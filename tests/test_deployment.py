@@ -120,6 +120,10 @@ def test_user_probe_encrypts_and_consumes_in_same_scope(
     assert consumer[:2] == ["systemd-run", "--user"]
     assert "--wait" in consumer and "--collect" in consumer
     assert any(item.startswith("--property=LoadCredentialEncrypted=") for item in consumer)
+    assert any(
+        "${CREDENTIALS_DIRECTORY}/panic-monitor-probe" in item
+        for item in consumer
+    )
     assert consumer[-1] == "/bin/true"
     assert calls[2][:3] == ["systemctl", "--user", "stop"]
 
@@ -139,6 +143,33 @@ def test_system_probe_omits_user_scope(
     assert deployment.probe_systemd_credentials(context).viable
     assert "--user" not in calls[0]
     assert "--user" not in calls[1]
+
+
+def test_system_probe_supports_pre_no_ask_password_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context = make_context(tmp_path, system=True)
+    calls: list[list[str]] = []
+    monkeypatch.setattr(deployment.shutil, "which", lambda name: f"/usr/bin/{name}")
+
+    def run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        calls.append(command)
+        if "--no-ask-password" in command:
+            return subprocess.CompletedProcess(
+                command,
+                1,
+                stdout=b"",
+                stderr=b"systemd-creds: unrecognized option '--no-ask-password'",
+            )
+        return subprocess.CompletedProcess(command, 0, stdout=b"", stderr=b"")
+
+    monkeypatch.setattr(deployment.subprocess, "run", run)
+
+    assert deployment.probe_systemd_credentials(context).viable
+    assert "--no-ask-password" in calls[0]
+    assert calls[1][0:2] == ["systemd-creds", "encrypt"]
+    assert "--no-ask-password" not in calls[1]
+    assert calls[2][0] == "systemd-run"
 
 
 def test_probe_reports_credential_consumer_failure(
@@ -170,6 +201,7 @@ def test_render_quotes_spaces_dollars_and_specifiers(tmp_path: Path) -> None:
         exec_start=context.executable_argv,
         config_dir=context.config_dir,
         data_dir=context.data_dir,
+        runtime_dir=context.runtime_dir,
         password_backend="machine-id",
         credential_file=None,
         system=False,
@@ -182,11 +214,29 @@ def test_render_quotes_spaces_dollars_and_specifiers(tmp_path: Path) -> None:
         in content
     )
     assert f'ReadWritePaths={tmp_path}/config\\x20space%%dir ' in content
+    assert f' {context.runtime_dir}' in content
+    assert f"RuntimeDirectory={context.runtime_dir.name}" in content
     assert service_install._systemd_quote('/tmp/$state%name') == '"/tmp/$state%%name"'
     assert (
         service_install._systemd_quote('/tmp/$state%name', exec_argument=True)
         == '"/tmp/$$state%%name"'
     )
+
+
+def test_system_unit_allows_iroh_interface_discovery(tmp_path: Path) -> None:
+    context = make_context(tmp_path, system=True)
+
+    content = service_install._render_unit(
+        exec_start=context.executable_argv,
+        config_dir=context.config_dir,
+        data_dir=context.data_dir,
+        runtime_dir=context.runtime_dir,
+        password_backend="machine-id",
+        credential_file=None,
+        system=True,
+    )
+
+    assert "RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK" in content
 
 
 @pytest.mark.parametrize("backend", ["env", "stdin", "pinentry"])

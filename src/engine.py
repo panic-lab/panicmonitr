@@ -234,6 +234,28 @@ class MonitorEngine(HeartbeatClientMixin, PushClientMixin, LogsClientMixin, Stat
 
         logger.info("Node started  id={}", self._node_id_str[:16])
 
+    async def _build_iroh_node_for_startup(self) -> None:
+        """Build Iroh with a bounded retry for cold/offline startup races."""
+        attempts = 3
+        for attempt in range(1, attempts + 1):
+            try:
+                await self._build_iroh_node()
+                return
+            except Exception as exc:  # noqa: BLE001
+                if attempt == attempts:
+                    raise
+                delay = attempt
+                logger.warning(
+                    "[init] iroh node creation failed ({}/{}): {}: {}; "
+                    "retrying in {}s",
+                    attempt,
+                    attempts,
+                    type(exc).__name__,
+                    exc,
+                    delay,
+                )
+                await asyncio.sleep(delay)
+
     async def _maybe_rebuild_iroh(self, trigger_peer_id: str) -> None:
         """Tear down and rebuild ``self._iroh`` to escape a stuck path-picker.
 
@@ -338,7 +360,7 @@ class MonitorEngine(HeartbeatClientMixin, PushClientMixin, LogsClientMixin, Stat
             self._logstore.record_event(EV_AGENT_STARTED, {"node_id": self._node_id_str})
             logger.info("[init] stats collector + logstore ready (role={})", self._role.value)
 
-        await self._build_iroh_node()
+        await self._build_iroh_node_for_startup()
 
         self._devices = self._load_devices()
         logger.info("Dashboard loaded  monitor targets={}", len(self._devices))

@@ -206,7 +206,7 @@ def parse_args() -> argparse.Namespace:
     g_svcopt.add_argument("--user", action="store_true", help="Install as a user unit (default when not running as root)")
     g_svcopt.add_argument("--system", action="store_true", help="Install as a system unit (default when running as root)")
     g_svcopt.add_argument("--force", action="store_true", help="Overwrite an existing unit file")
-    g_svcopt.add_argument("--rotate-password", action="store_true", help="Re-encrypt the stored credential under the current backend")
+    g_svcopt.add_argument("--rotate-password", action="store_true", help="Deprecated alias for --rotate-credential")
 
     args = parser.parse_args()
 

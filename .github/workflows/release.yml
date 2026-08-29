@@ -1,3 +1,4 @@
+---
 name: release
 
 # Build self-contained binaries for Linux x86_64 + aarch64 and publish them to
@@ -9,13 +10,13 @@ name: release
 # require glibc >= 2.35 (Debian 12+, Ubuntu 22.04+, Fedora 36+). To support
 # older distros, build inside a manylinux_2_28 container instead.
 
-on:
+"on":
   push:
     tags:
       - "v*"
 
 permissions:
-  contents: write # needed to create the release and upload assets
+  contents: write  # needed to create the release and upload assets
 
 jobs:
   build:
@@ -55,10 +56,13 @@ jobs:
         run: |
           ./dist/panic-monitor --version
           ./dist/panic-monitor --selftest
+          ! ./dist/panic-monitor --healthcheck
 
       - name: Stage release asset
         run: |
-          install -Dm755 dist/panic-monitor "out/panic-monitor-linux-${{ matrix.arch }}"
+          install -Dm755 \
+            dist/panic-monitor \
+            "out/panic-monitor-linux-${{ matrix.arch }}"
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
@@ -80,7 +84,10 @@ jobs:
       - name: Generate checksums.txt
         run: |
           cd dist
-          sha256sum panic-monitor-linux-x86_64 panic-monitor-linux-aarch64 > checksums.txt
+          sha256sum \
+            panic-monitor-linux-x86_64 \
+            panic-monitor-linux-aarch64 \
+            > checksums.txt
           cat checksums.txt
 
       - name: Publish GitHub Release

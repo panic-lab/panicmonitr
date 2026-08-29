@@ -1,0 +1,96 @@
+---
+name: systemd integration
+
+"on":
+  pull_request:
+    paths:
+      - "main.py"
+      - "src/**"
+      - "tests/integration/systemd/**"
+      - ".github/workflows/systemd-integration.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  deployment:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: ubuntu-22.04-systemd-249
+            image: >-
+              ubuntu:22.04@sha256:2edbbc5dc405e9612ba3584ce95480277e3eb374407b5505fe26f17df77c7dbc
+            systemd: "249"
+            user_backend: machine-id
+            system_backend: machine-id
+          - name: ubuntu-24.04-systemd-255
+            image: >-
+              ubuntu:24.04@sha256:33ceb71981b602c1a7443a53469e4dba065f7503eab3078a2d7a57a2ab987517
+            systemd: "255"
+            user_backend: machine-id
+            system_backend: systemd-creds
+          - name: debian-13-systemd-257
+            image: >-
+              debian:13@sha256:f324c7ff54321e8d9c588493a20244965938ce0aa50bbd1022d38010e9ffc4b1
+            systemd: "257"
+            user_backend: machine-id
+            system_backend: systemd-creds
+          - name: fedora-43-systemd-258
+            image: >-
+              fedora:43@sha256:a651ddf48ea28a06ed4e1e6519f51c9f47e7a5a138722ade87369b8fbb7e5b42
+            systemd: "258"
+            user_backend: systemd-creds
+            system_backend: systemd-creds
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build frozen binary in matrix image
+        run: |
+          docker build \
+            --build-arg 'BASE_IMAGE=${{ matrix.image }}' \
+            --tag 'panic-monitor-systemd:${{ matrix.systemd }}' \
+            --file tests/integration/systemd/Dockerfile .
+
+      - name: Boot privileged systemd container
+        run: |
+          docker run --detach --privileged --cgroupns=host \
+            --name panic-monitor-systemd \
+            --tmpfs /run --tmpfs /run/lock \
+            --volume /sys/fs/cgroup:/sys/fs/cgroup:rw \
+            'panic-monitor-systemd:${{ matrix.systemd }}'
+          for attempt in $(seq 1 30); do
+            state="$(
+              docker exec panic-monitor-systemd \
+                systemctl is-system-running 2>/dev/null || true
+            )"
+            case "$state" in
+              running | degraded) exit 0 ;;
+            esac
+            sleep 1
+          done
+          docker exec panic-monitor-systemd systemctl --failed
+          exit 1
+
+      - name: Exercise deployment lifecycle
+        run: |
+          docker exec \
+            --env 'EXPECTED_SYSTEMD_MAJOR=${{ matrix.systemd }}' \
+            --env 'EXPECTED_USER_BACKEND=${{ matrix.user_backend }}' \
+            --env 'EXPECTED_SYSTEM_BACKEND=${{ matrix.system_backend }}' \
+            panic-monitor-systemd \
+            /workspace/tests/integration/systemd/run.sh
+
+      - name: Collect systemd logs
+        if: failure()
+        run: |
+          docker exec panic-monitor-systemd systemctl --failed || true
+          docker exec panic-monitor-systemd journalctl --no-pager -n 300 || true
+
+      - name: Remove systemd container
+        if: always()
+        run: docker rm --force panic-monitor-systemd || true

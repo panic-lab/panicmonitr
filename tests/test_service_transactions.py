@@ -226,8 +226,47 @@ def test_backend_switch_deletes_old_credential_only_after_health(
         rotate_password=True,
     ) == 0
     assert not old_credential.exists()
-    assert (context.config_dir / "password.cred").read_bytes() == b"new system credential"
+    assert (context.config_dir / password.CRED_NAME).read_bytes() == b"new system credential"
     assert context.load_manifest().credential_backend == "systemd-creds"  # type: ignore[union-attr]
+
+
+def test_force_migrates_legacy_systemd_credential_filename(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context = make_context(tmp_path)
+    prepare_identity(context)
+    context.unit_path.parent.mkdir(parents=True)
+    context.unit_path.write_text(
+        "ExecStart=/bin/true --password-from systemd-creds\n"
+    )
+    context.save_manifest("systemd-creds")
+    legacy = context.config_dir / "password.cred"
+    legacy.write_bytes(b"encrypted credential")
+
+    monkeypatch.setattr(
+        service_install.DeploymentContext, "create", lambda **_kwargs: context
+    )
+    monkeypatch.setattr(
+        service_install, "_validate_unit", lambda *_args, **_kwargs: None
+    )
+    monkeypatch.setattr(
+        service_install, "_systemctl", lambda *args, **_kwargs: completed(args)
+    )
+    monkeypatch.setattr(
+        service_install, "_wait_for_health", lambda _context: (True, "healthy")
+    )
+    monkeypatch.setattr(
+        service_install,
+        "_prompt_password",
+        lambda *_args: pytest.fail("legacy filename migration must not prompt"),
+    )
+
+    assert service_install.install_service(force=True) == 0
+
+    migrated = context.config_dir / password.CRED_NAME
+    assert migrated.read_bytes() == b"encrypted credential"
+    assert not legacy.exists()
+    assert str(migrated) in context.unit_path.read_text()
 
 
 @pytest.mark.parametrize("succeed", [True, False])
@@ -249,9 +288,13 @@ def test_service_password_reset_commits_or_rolls_back_both_files(
     monkeypatch.setattr(
         service_install.DeploymentContext, "create", lambda **_kwargs: context
     )
-    monkeypatch.setattr(
-        service_install, "_systemctl", lambda *args, **_kwargs: completed(args)
-    )
+    systemctl_calls: list[tuple[str, ...]] = []
+
+    def systemctl(*args: str, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        systemctl_calls.append(args)
+        return completed(args)
+
+    monkeypatch.setattr(service_install, "_systemctl", systemctl)
     if succeed:
         health_results = iter(((True, "candidate healthy"),))
     else:
@@ -268,6 +311,11 @@ def test_service_password_reset_commits_or_rolls_back_both_files(
         identity_meta_path=context.identity_meta_path,
     )
 
+    actions = [call[0] for call in systemctl_calls]
+    for index, action in enumerate(actions):
+        if action == "restart":
+            assert actions[index - 1] == "reset-failed"
+
     if succeed:
         assert result == 0
         unlock_identity(NEW_PASSWORD, context.identity_path, context.identity_meta_path)
@@ -279,6 +327,85 @@ def test_service_password_reset_commits_or_rolls_back_both_files(
         assert context.identity_meta_path.read_bytes() == original_meta
         assert (context.config_dir / paths.PASSWORD_ENC_NAME).read_bytes() == original_credential
         unlock_identity(IDENTITY_PASSWORD, context.identity_path, context.identity_meta_path)
+
+
+@pytest.mark.parametrize("succeed", [True, False])
+def test_password_reset_bootstraps_and_migrates_legacy_systemd_unit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, succeed: bool
+) -> None:
+    context = make_context(tmp_path)
+    prepare_identity(context)
+    context.unit_path.parent.mkdir(parents=True)
+    legacy_credential = context.config_dir / "password.cred"
+    legacy_credential.write_bytes(b"old credential")
+    context.unit_path.write_text(
+        "[Service]\n"
+        f"LoadCredentialEncrypted={password.CRED_NAME}:"
+        f"{service_install._systemd_path(legacy_credential)}\n"
+        "ExecStart=/opt/panic-monitor --password-from systemd-creds\n"
+    )
+    original_unit = context.unit_path.read_bytes()
+
+    monkeypatch.setattr(
+        service_install.DeploymentContext, "create", lambda **_kwargs: context
+    )
+    monkeypatch.setattr(
+        service_install, "_validate_unit", lambda *_args, **_kwargs: None
+    )
+    monkeypatch.setattr(
+        service_install, "_systemctl", lambda *args, **_kwargs: completed(args)
+    )
+    health_results = (
+        iter(((True, "candidate healthy"),))
+        if succeed
+        else iter(((False, "candidate bad"), (True, "old healthy")))
+    )
+    monkeypatch.setattr(
+        service_install,
+        "_wait_for_health",
+        lambda _context: next(health_results),
+    )
+    monkeypatch.setattr(
+        service_install, "_service_diagnostics", lambda _context: "diagnostics"
+    )
+
+    def encrypt(_password: str, destination: Path, **_kwargs: object) -> None:
+        destination.write_bytes(b"new credential")
+
+    monkeypatch.setattr(service_install, "_encrypt_credential", encrypt)
+
+    result = service_install.reset_deployed_password(
+        IDENTITY_PASSWORD,
+        NEW_PASSWORD,
+        identity_path=context.identity_path,
+        identity_meta_path=context.identity_meta_path,
+    )
+
+    if succeed:
+        assert result == 0
+        manifest = context.load_manifest()
+        assert manifest is not None
+        assert manifest.credential_backend == "systemd-creds"
+        assert (
+            context.config_dir / password.CRED_NAME
+        ).read_bytes() == b"new credential"
+        assert not legacy_credential.exists()
+        assert (
+            str(context.config_dir / password.CRED_NAME)
+            in context.unit_path.read_text()
+        )
+        unlock_identity(
+            NEW_PASSWORD, context.identity_path, context.identity_meta_path
+        )
+    else:
+        assert result == 1
+        assert not context.manifest_path.exists()
+        assert not (context.config_dir / password.CRED_NAME).exists()
+        assert legacy_credential.read_bytes() == b"old credential"
+        assert context.unit_path.read_bytes() == original_unit
+        unlock_identity(
+            IDENTITY_PASSWORD, context.identity_path, context.identity_meta_path
+        )
 
 
 def test_healthcheck_requires_answer_not_just_socket_file(

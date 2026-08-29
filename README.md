@@ -52,7 +52,7 @@ curl -fsSL https://raw.githubusercontent.com/Pallav0099/panicmonitr/main/install
 ```
 
 That's the whole install. It figures out which build your machine needs,
-downloads it, checks it wasn't tampered with, and adds the `panic-monitor`
+downloads it, requires and verifies the release SHA-256 checksum, and adds the `panic-monitor`
 command. Works on **Linux** -- both regular PCs/servers (`x86_64`) and ARM
 boards like the Raspberry Pi (`aarch64`), on any reasonably modern system
 (Debian 12+, Ubuntu 22.04+, Fedora 36+, or newer).
@@ -82,9 +82,9 @@ pip install -e .
 
 ### Upgrading
 
-Re-run the same one-liner -- it overwrites the binary in place and, if a
-`panic-monitor` service is enabled, **restarts it** so the new version takes
-effect immediately:
+Re-run the same one-liner. It verifies and smoke-tests the download before it
+touches the installed executable, stages the candidate on the destination
+filesystem, and atomically swaps it into place:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Pallav0099/panicmonitr/main/install.sh | sh
@@ -92,11 +92,10 @@ curl -fsSL https://raw.githubusercontent.com/Pallav0099/panicmonitr/main/install
 
 Your state -- identity (`secret.key`/`secret.meta`), trust log, peer cache, and
 history DBs -- lives in your config/data dirs and is **never touched** by an
-upgrade; your stored password backend is preserved too. If you re-render the
-systemd unit (`panic-monitor --install-service --force`), that now restarts an
-already-running daemon as well (older versions left the running process on the
-old binary). Dashboard logins survive the restart, so any open tab stays signed
-in.
+upgrade; your unit and stored password backend are preserved too. If the service
+was active, the installer restarts it and waits for `--healthcheck`. A failed
+restart or readiness check atomically restores the previous binary, restarts it,
+verifies recovery, and exits non-zero. An inactive service remains inactive.
 
 ---
 
@@ -142,17 +141,25 @@ at boot. It **auto-selects** the backend -- you don't normally pass anything:
 
 | Backend | When auto-chosen | How it protects the password |
 |---|---|---|
-| `systemd-creds` | systemd >= 250 (system) / >= 256 (user) | host-bound, encrypted via systemd's credential key |
-| `machine-id` | anything older, or headless | encrypted at rest, key derived from `/etc/machine-id` (argon2id) -- no D-Bus required |
+| `systemd-creds` | a throwaway credential can be encrypted and consumed by a transient unit in the requested manager scope | host-bound, encrypted via systemd's credential key |
+| `machine-id` | the real service-manager probe fails | encrypted at rest, key derived from `/etc/machine-id` (argon2id) -- no D-Bus required |
 
-So on current LTS distros (Ubuntu 22.04/24.04, Debian 12 -- all < systemd 256 in
-user mode) and on headless servers, install **just works** via the portable
-`machine-id` backend. The `machine-id` ciphertext is bound to the host: copying
-it to another machine yields nothing. It is encryption *at rest*, not protection
-against a process already running as your user or against root on the same box --
-for that, use `systemd-creds` where the service manager supports it.
+The probe uses `systemd-creds encrypt --no-ask-password` with the requested
+user/system scope, then asks `systemd-run` in that same scope to load the
+credential, verifies that it is non-empty in `$CREDENTIALS_DIRECTORY`, and
+runs `/bin/true`. A missing binary, manager-bus error, or
+`243/CREDENTIALS` result triggers a warning with the concrete reason and an
+automatic machine-ID fallback. An explicit `--password-from systemd-creds`
+request fails before changing the unit, manifest, or credential.
 
-Force a specific backend with `--password-from {systemd-creds,machine-id,env,stdin,pinentry}`.
+The machine-ID ciphertext is host-bound: copying it to another machine yields
+nothing. This is encryption at rest, not protection against another process
+running as the same user or against root, because `/etc/machine-id` is not a
+secret. Prefer `systemd-creds` where the real consumer probe succeeds.
+
+Service installation accepts only `systemd-creds` and `machine-id`. The `env`,
+`stdin`, and `pinentry` providers remain available for direct daemon/container
+execution and are rejected for services with an actionable error.
 
 ---
 
@@ -389,7 +396,8 @@ User mode (default):
     secret.meta      Node ID + argon2 salt (0600)
     peers.json       materialized peer cache
     log.jsonl        append-only signed trust log
-    password.cred    encrypted password -- systemd-creds backend (0600)
+    deployment.json  schema, service scope, installed credential backend (0600)
+    panic-monitor-password  encrypted password -- systemd-creds backend (0600)
     password.enc     versioned machine-id credential envelope (0600)
 
 ~/.local/share/panic-monitor/
@@ -400,7 +408,7 @@ $XDG_RUNTIME_DIR/panic-monitor/
     control.sock     daemon <-> CLI IPC (0600, owner-only)
 ```
 
-Only one of `password.cred` / `password.enc` exists, depending
+Only one of `panic-monitor-password` / `password.enc` exists, depending
 on the chosen password backend.
 
 Root mode: `/etc/panic-monitor`, `/var/lib/panic-monitor`, `/run/panic-monitor`.
@@ -419,9 +427,17 @@ journalctl --user -u panic-monitor.service -f
 # Restart
 systemctl --user daemon-reload && systemctl --user restart panic-monitor.service
 
-# Password rotation
-panic-monitor --reset-password                                    # re-seal identity
-panic-monitor --install-service --rotate-password --force         # re-encrypt cred
+# Credential rotation (preserves the installed backend)
+panic-monitor --rotate-credential
+
+# Explicit transactional backend switch
+panic-monitor --rotate-credential --password-from machine-id
+
+# Password reset (identity + service credential + restart in one transaction)
+panic-monitor --reset-password
+
+# Operator readiness check: succeeds only when the control socket answers
+panic-monitor --healthcheck
 
 # System (root) mode -- runs at boot, full sandbox
 sudo panic-monitor --init
@@ -431,8 +447,8 @@ sudo panic-monitor --install-service
 panic-monitor --uninstall-service
 ```
 
-See [docs/systemd.md](docs/systemd.md) for hardening details and the full
-sandbox directive table.
+See [SYSTEMD.md](SYSTEMD.md) for transaction ordering, backend probing,
+recovery behavior, diagnostics, and sandbox details.
 
 ---
 
@@ -447,11 +463,12 @@ panic-monitor --help
 | **Identity** | |
 | `--init` | Generate signing identity |
 | `--show-identity` | Print Node ID (no password) |
-| `--reset-password` | Re-seal under a new password |
+| `--reset-password` | Transactionally re-seal identity and deployed service credential |
 | **Service** | |
 | `--install-service [--user\|--system] [--force]` | Render + enable systemd unit |
 | `--uninstall-service` | Remove systemd unit |
-| `--rotate-credential` | Re-encrypt stored password |
+| `--rotate-credential [--password-from BACKEND]` | Re-encrypt in place or explicitly switch service backend |
+| `--healthcheck` | Exit 0 only when the daemon control socket answers |
 | `--daemon` | Run headless (non-systemd) |
 | `--tui` | Interactive terminal UI |
 | **Peers** | |
@@ -479,7 +496,7 @@ panic-monitor --help
 | `--no-docker` | Skip container stats |
 | `--push-to NID` | Reverse heartbeat for NAT (repeatable) |
 | `--webhook-url URL` | POST alerts to this URL |
-| `--password-from BACKEND` | systemd-creds, machine-id, stdin, env, pinentry (auto-selected if unset) |
+| `--password-from BACKEND` | systemd-creds or machine-id for services; stdin, env, and pinentry for direct execution |
 
 ### Non-systemd / Docker
 
@@ -493,14 +510,27 @@ Set `PANIC_MONITOR_CONFIG_DIR` and `PANIC_MONITOR_DATA_DIR` to mounted volumes.
 
 ## Troubleshooting
 
-**`status=243/CREDENTIALS` (Wrong medium type)** -- password encrypted with
-wrong scope. Fix: `panic-monitor --install-service --rotate-password --force`
+**`status=243/CREDENTIALS` (Wrong medium type)** -- the credential cannot be
+loaded in this manager scope. The installer prints `systemctl show`, a bounded
+journal tail, and rolls back automatically. Check the probe reason, then use
+`panic-monitor --rotate-credential --password-from machine-id` or explicitly
+retry `systemd-creds` after repairing the manager/credential setup.
 
-**`status=218/CAPABILITIES` (Operation not permitted)** -- hardening directive
-needs root. Fix: `panic-monitor --install-service --force`
+**`status=218/CAPABILITIES` (Operation not permitted)** -- a manager cannot
+apply a system-only hardening directive. Confirm that a user install was not
+rendered with a system unit and re-run `panic-monitor --install-service --force`.
 
-**`status=226/NAMESPACE` (No such file)** -- state dir missing or stale
-mount config. Fix: `panic-monitor --init && panic-monitor --install-service --force`
+**`status=226/NAMESPACE` (No such file)** -- a state path is missing or blocked
+by namespace hardening. Confirm the paths printed by the installer, then re-run
+`panic-monitor --install-service --force`.
+
+**Service is active but management commands fail** -- readiness is the control
+socket, not systemd's process state. Run `panic-monitor --healthcheck`; a failed
+install/rotation already rolls back when this check does not pass within 30s.
+
+**Scope error** -- root cannot create `--user` deployments and non-root users
+cannot create `--system` deployments. Run the command as the account that will
+own the selected service manager and state.
 
 **`argon2 Threading failure`** -- old unit had `LimitNPROC=` (per-user, not
 per-service). Fix: `panic-monitor --install-service --force`

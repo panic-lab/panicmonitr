@@ -38,6 +38,7 @@ from src.deployment import (
 )
 from src.fileutil import atomic_write_bytes, atomic_write_text, ensure_private_dir
 from src.identity import seal_identity_seed, unlock_identity
+from src.password import CRED_NAME
 from src.sysenv import system_env
 
 
@@ -359,6 +360,7 @@ def _rollback_service(
         print("Rollback daemon-reload failed.", file=sys.stderr)
         ok = False
     if not fresh:
+        _systemctl("reset-failed", SERVICE_NAME, system=context.system)
         restarted = _systemctl("restart", SERVICE_NAME, system=context.system)
         if restarted.returncode != 0:
             print("Rollback could not restart the previous service.", file=sys.stderr)
@@ -384,7 +386,12 @@ def _remove_stale_credentials(
     stale: list[Path] = []
     if old_backend is not None and old_backend != new_backend:
         if old_backend == "systemd-creds":
-            stale.append(context.config_dir / "password.cred")
+            stale.extend(
+                (
+                    context.config_dir / CRED_NAME,
+                    context.config_dir / "password.cred",
+                )
+            )
         elif old_backend == "machine-id":
             stale.extend(
                 (
@@ -395,6 +402,10 @@ def _remove_stale_credentials(
     elif new_backend == "machine-id" and machine_credential_replaced:
         # Finishes a successful legacy two-file migration.
         stale.append(context.config_dir / paths.PASSWORD_SALT_NAME)
+    elif new_backend == "systemd-creds":
+        # v0.1.4 aligns the source filename with the embedded credential name
+        # for systemd 255. Remove the old filename only after health succeeds.
+        stale.append(context.config_dir / "password.cred")
     for path in stale:
         try:
             path.unlink(missing_ok=True)
@@ -426,6 +437,7 @@ def _render_unit(
     exec_start: str | Sequence[str],
     config_dir: Path,
     data_dir: Path,
+    runtime_dir: Path,
     password_backend: str,
     credential_file: Path | None,
     system: bool,
@@ -466,7 +478,9 @@ def _render_unit(
             "ProtectKernelModules=yes\n"
             "ProtectControlGroups=yes\n"
             "RestrictSUIDSGID=yes\n"
-            "RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX\n"
+            # Iroh enumerates local interfaces through a netlink socket before
+            # binding its IPv4/IPv6 endpoints.
+            "RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK\n"
             "SystemCallFilter=@system-service\n"
             "SystemCallArchitectures=native\n"
         )
@@ -500,9 +514,16 @@ def _render_unit(
         config_environment=_systemd_quote(f"PANIC_MONITOR_CONFIG_DIR={config_dir}"),
         data_environment=_systemd_quote(f"PANIC_MONITOR_DATA_DIR={data_dir}"),
         working_dir=_systemd_path(config_dir),
+        runtime_directory_name=_systemd_path(runtime_dir.name),
         credential_directive=credential_directive,
         password_env_directive=password_env_directive,
-        read_write_paths=" ".join((_systemd_path(config_dir), _systemd_path(data_dir))),
+        read_write_paths=" ".join(
+            (
+                _systemd_path(config_dir),
+                _systemd_path(data_dir),
+                _systemd_path(runtime_dir),
+            )
+        ),
         wanted_by="multi-user.target" if system else "default.target",
         extra_hardening=extra_hardening,
     )
@@ -642,9 +663,10 @@ def install_service(
     credential_file: Path | None = None
     password: str | None = None
     if password_backend == "systemd-creds":
-        credential_file = config_dir / "password.cred"
+        credential_file = config_dir / CRED_NAME
+        legacy_credential_file = config_dir / "password.cred"
         if (
-            not credential_file.exists()
+            not (credential_file.exists() or legacy_credential_file.exists())
             or rotate_password
             or switching_backend
             or installed is None
@@ -682,6 +704,19 @@ def install_service(
     transaction = _FileTransaction()
     machine_credential_replaced = False
     try:
+        if (
+            password_backend == "systemd-creds"
+            and password is None
+            and credential_file is not None
+            and not credential_file.exists()
+            and legacy_credential_file.exists()
+        ):
+            transaction.stage_bytes(
+                credential_file,
+                legacy_credential_file.read_bytes(),
+                mode=0o600,
+                private_parent=True,
+            )
         if password is not None:
             if password_backend == "systemd-creds":
                 assert credential_file is not None
@@ -703,9 +738,10 @@ def install_service(
             exec_start=context.executable_argv,
             config_dir=config_dir,
             data_dir=data_dir,
+            runtime_dir=context.runtime_dir,
             password_backend=password_backend,
             credential_file=(
-                config_dir / "password.cred"
+                config_dir / CRED_NAME
                 if password_backend == "systemd-creds"
                 else None
             ),
@@ -747,6 +783,7 @@ def install_service(
             failure = "systemd daemon-reload rejected the candidate unit"
         if failure is None:
             action = "start" if fresh else "restart"
+            _systemctl("reset-failed", SERVICE_NAME, system=context.system)
             activation = _systemctl(action, SERVICE_NAME, system=context.system)
             if activation.returncode != 0:
                 failure = f"systemctl {action} failed"
@@ -839,6 +876,7 @@ def reset_deployed_password(
 
     transaction = _FileTransaction()
     machine_credential_replaced = False
+    unit_replaced = False
     try:
         key_candidate = transaction.stage_path(
             identity_path, mode=0o600, private_parent=True
@@ -849,13 +887,33 @@ def reset_deployed_password(
         seal_identity_seed(seed, new_password, key_candidate, meta_candidate)
 
         if installed.credential_backend == "systemd-creds":
-            credential_target = context.config_dir / "password.cred"
+            credential_target = context.config_dir / CRED_NAME
             credential_candidate = transaction.stage_path(
                 credential_target, mode=0o600, private_parent=True
             )
             _encrypt_credential(
                 new_password, credential_candidate, system=context.system
             )
+            legacy_credential = context.config_dir / "password.cred"
+            legacy_source = _systemd_path(legacy_credential)
+            current_unit = context.unit_path.read_text(encoding="utf-8")
+            if legacy_source in current_unit:
+                unit_candidate = transaction.stage_text(
+                    context.unit_path,
+                    _render_unit(
+                        exec_start=context.executable_argv,
+                        config_dir=context.config_dir,
+                        data_dir=context.data_dir,
+                        runtime_dir=context.runtime_dir,
+                        password_backend="systemd-creds",
+                        credential_file=credential_target,
+                        system=context.system,
+                    ),
+                    mode=0o644,
+                    private_parent=False,
+                )
+                _validate_unit(unit_candidate, system=context.system)
+                unit_replaced = True
         else:
             from src.password import seal_password_to_path
 
@@ -865,6 +923,12 @@ def reset_deployed_password(
             )
             seal_password_to_path(new_password, credential_candidate)
             machine_credential_replaced = True
+        transaction.stage_text(
+            context.manifest_path,
+            installed.to_json(),
+            mode=0o600,
+            private_parent=True,
+        )
     except Exception as exc:
         try:
             transaction.rollback()
@@ -876,10 +940,16 @@ def reset_deployed_password(
     failure: str | None = None
     try:
         transaction.activate()
-        restarted = _systemctl("restart", SERVICE_NAME, system=context.system)
-        if restarted.returncode != 0:
-            failure = "service restart failed with the candidate password"
-        else:
+        if unit_replaced:
+            reloaded = _systemctl("daemon-reload", system=context.system)
+            if reloaded.returncode != 0:
+                failure = "systemd rejected the migrated credential unit"
+        if failure is None:
+            _systemctl("reset-failed", SERVICE_NAME, system=context.system)
+            restarted = _systemctl("restart", SERVICE_NAME, system=context.system)
+            if restarted.returncode != 0:
+                failure = "service restart failed with the candidate password"
+        if failure is None:
             healthy, detail = _wait_for_health(context)
             if not healthy:
                 failure = f"candidate password failed readiness: {detail}"

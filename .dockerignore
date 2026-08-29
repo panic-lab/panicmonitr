@@ -1,0 +1,14 @@
+.git
+.github
+.venv
+.pytest_cache
+__pycache__
+**/__pycache__
+build
+dist
+downloads
+docs
+assets
+*.egg-info
+*.md
+!README.md

@@ -253,7 +253,9 @@ def probe_systemd_credentials(context: DeploymentContext) -> CredentialProbeResu
     systemctl = list(context.systemctl_prefix)
     try:
         with tempfile.TemporaryDirectory(prefix="panic-monitor-credential-probe-") as raw_dir:
-            credential_path = Path(raw_dir) / "probe.cred"
+            # systemd 255 requires the encrypted credential's embedded name
+            # to match its source filename before it will materialize it.
+            credential_path = Path(raw_dir) / "panic-monitor-probe"
             encrypt = [
                 "systemd-creds",
                 "encrypt",
@@ -263,6 +265,11 @@ def probe_systemd_credentials(context: DeploymentContext) -> CredentialProbeResu
             if not context.system:
                 encrypt.append("--user")
             encrypt += ["-", str(credential_path)]
+            encrypt_env = system_env()
+            # Older systemd-creds releases predate --no-ask-password. Keep
+            # their compatible system-host-key path non-interactive too.
+            encrypt_env["SYSTEMD_ASK_PASSWORD_AGENT"] = "0"
+            encrypt_env["SYSTEMD_ASK_PASSWORD_WALL"] = "0"
             try:
                 encrypted = subprocess.run(
                     encrypt,
@@ -270,10 +277,31 @@ def probe_systemd_credentials(context: DeploymentContext) -> CredentialProbeResu
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     check=False,
-                    env=system_env(),
+                    env=encrypt_env,
                 )
             except OSError as exc:
                 return CredentialProbeResult(False, f"credential encryption could not run: {exc}")
+            detail = _failure_detail(encrypted)
+            if (
+                context.system
+                and encrypted.returncode != 0
+                and "--no-ask-password" in detail
+            ):
+                # systemd 255 can encrypt host-key credentials but does not
+                # yet expose --no-ask-password. User scope intentionally does
+                # not use this fallback because that release also lacks the
+                # matching --user encryption semantics.
+                compatible_encrypt = [
+                    item for item in encrypt if item != "--no-ask-password"
+                ]
+                encrypted = subprocess.run(
+                    compatible_encrypt,
+                    input=secrets.token_bytes(32),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    check=False,
+                    env=encrypt_env,
+                )
             if encrypted.returncode != 0:
                 return CredentialProbeResult(
                     False,
@@ -290,6 +318,8 @@ def probe_systemd_credentials(context: DeploymentContext) -> CredentialProbeResu
                 "--collect",
                 "--quiet",
                 f"--property=LoadCredentialEncrypted=panic-monitor-probe:{credential_path}",
+                "--property=ExecStartPre=/usr/bin/test -s "
+                "${CREDENTIALS_DIRECTORY}/panic-monitor-probe",
                 "/bin/true",
             ]
             try:
