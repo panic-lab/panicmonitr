@@ -13,9 +13,18 @@ def ensure_private_dir(path: Path) -> Path:
     return path
 
 
-def atomic_write_bytes(path: Path, data: bytes, mode: int = 0o600) -> None:
+def atomic_write_bytes(
+    path: Path,
+    data: bytes,
+    mode: int = 0o600,
+    *,
+    private_parent: bool = True,
+) -> None:
     """Durably replace *path* with owner-only data on the same filesystem."""
-    ensure_private_dir(path.parent)
+    if private_parent:
+        ensure_private_dir(path.parent)
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     temporary_path = Path(temporary)
     try:
@@ -39,5 +48,16 @@ def atomic_write_bytes(path: Path, data: bytes, mode: int = 0o600) -> None:
         raise
 
 
-def atomic_write_text(path: Path, data: str, mode: int = 0o600) -> None:
-    atomic_write_bytes(path, data.encode("utf-8"), mode=mode)
+def atomic_write_text(
+    path: Path,
+    data: str,
+    mode: int = 0o600,
+    *,
+    private_parent: bool = True,
+) -> None:
+    atomic_write_bytes(
+        path,
+        data.encode("utf-8"),
+        mode=mode,
+        private_parent=private_parent,
+    )

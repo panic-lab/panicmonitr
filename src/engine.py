@@ -448,12 +448,8 @@ class MonitorEngine(HeartbeatClientMixin, PushClientMixin, LogsClientMixin, Stat
         self._spawn_bg(self._startup_sync_all())
 
         # Local admin socket — CLI talks to the running daemon here.
-        try:
-            self._controlsock = ControlSocketServer(self)
-            self._controlsock.start()
-        except Exception as exc:
-            logger.error("[init] control socket startup failed: {}", exc)
-            self._controlsock = None
+        self._controlsock = ControlSocketServer(self)
+        self._controlsock.start()
 
         # Flask + Plotly web dashboard
         if self._dashboard_port:

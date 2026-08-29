@@ -176,12 +176,12 @@ def test_render_quotes_spaces_dollars_and_specifiers(tmp_path: Path) -> None:
     )
 
     assert f'ExecStart="{tmp_path}/bin space%%dir/panic-monitor" --daemon' in content
-    assert f'WorkingDirectory="{tmp_path}/config space%%dir"' in content
+    assert f'WorkingDirectory={tmp_path}/config\\x20space%%dir' in content
     assert (
         f'Environment="PANIC_MONITOR_CONFIG_DIR={tmp_path}/config space%%dir"'
         in content
     )
-    assert f'ReadWritePaths="{tmp_path}/config space%%dir" ' in content
+    assert f'ReadWritePaths={tmp_path}/config\\x20space%%dir ' in content
     assert service_install._systemd_quote('/tmp/$state%name') == '"/tmp/$state%%name"'
     assert (
         service_install._systemd_quote('/tmp/$state%name', exec_argument=True)
@@ -248,6 +248,8 @@ def test_automatic_probe_failure_falls_back_and_persists_machine_id(
     )
     monkeypatch.setattr(service_install, "_prompt_password", lambda *_args: identity_password)
     monkeypatch.setattr(service_install, "_systemctl", _successful_systemctl)
+    monkeypatch.setattr(service_install, "_validate_unit", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(service_install, "_wait_for_health", lambda *_args, **_kwargs: (True, "healthy"))
     monkeypatch.setattr(
         password_module,
         "_machine_id",
@@ -274,6 +276,8 @@ def test_force_preserves_manifest_backend_without_probe_or_prompt(
         service_install.DeploymentContext, "create", lambda **_kwargs: context
     )
     monkeypatch.setattr(service_install, "_systemctl", _successful_systemctl)
+    monkeypatch.setattr(service_install, "_validate_unit", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(service_install, "_wait_for_health", lambda *_args, **_kwargs: (True, "healthy"))
     monkeypatch.setattr(
         service_install,
         "probe_systemd_credentials",

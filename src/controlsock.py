@@ -25,6 +25,7 @@ from urllib.parse import parse_qs, urlparse
 from loguru import logger
 
 from src import paths
+from src.errors import DaemonConfigurationError
 
 if TYPE_CHECKING:
     from src.engine import MonitorEngine
@@ -363,23 +364,32 @@ class ControlSocketServer:
         return self._socket_path
 
     def start(self) -> None:
-        paths.ensure_runtime_dir()
-
-        class BoundHandler(_ControlHandler):
-            pass
-
-        BoundHandler.engine = self._engine
         try:
+            paths.ensure_runtime_dir()
+
+            class BoundHandler(_ControlHandler):
+                pass
+
+            BoundHandler.engine = self._engine
             self._server = _UnixHTTPServer(self._socket_path, BoundHandler)
-        except OSError as exc:
-            logger.error("[controlsock] bind {} failed: {}", self._socket_path, exc)
-            return
-        self._thread = threading.Thread(
-            target=self._server.serve_forever,
-            name="panic-monitor-controlsock",
-            daemon=True,
-        )
-        self._thread.start()
+            self._thread = threading.Thread(
+                target=self._server.serve_forever,
+                name="panic-monitor-controlsock",
+                daemon=True,
+            )
+            self._thread.start()
+        except Exception as exc:
+            if self._server is not None:
+                self._server.server_close()
+            self._server = None
+            self._thread = None
+            try:
+                os.unlink(self._socket_path)
+            except OSError:
+                pass
+            raise DaemonConfigurationError(
+                f"control socket startup failed at {self._socket_path}: {exc}"
+            ) from exc
         logger.info("[controlsock] listening on {}", self._socket_path)
 
     def stop(self) -> None:

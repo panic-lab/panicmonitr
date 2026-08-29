@@ -13,12 +13,6 @@ StartLimitBurst=5
 Type=simple
 {credential_directive}{password_env_directive}
 
-# Brief pause before exec so the network stack has time to come up. On older systemd
-# user-sessions network-online.target may be satisfied before sockets are
-# routable. 2 s is negligible in practice but prevents a failed first relay
-# dial from marking the service stale immediately after install.
-ExecStartPre=/bin/sleep 2
-
 ExecStart={exec_start} --daemon \
     --identity      {identity_path} \
     --identity-meta {identity_meta_path} \
@@ -36,7 +30,7 @@ Restart=on-failure
 RestartSec=5
 # Do not restart if the process exits with code 78 (EX_CONFIG) — that means
 # a fatal config error (bad password, missing key) that a restart won't fix.
-RestartPreventExitStatus=78
+RestartPreventExitStatus=78 243
 
 # Resource limits — generous enough for routine operation, tight enough to
 # cap a runaway leak before it can take down the host.

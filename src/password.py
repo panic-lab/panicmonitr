@@ -91,8 +91,8 @@ def _machine_id_digest(machine_id: bytes) -> str:
     return hashlib.sha256(machine_id).hexdigest()
 
 
-def seal_password_to_disk(password: str, config_dir: Path) -> Path:
-    """Atomically write a version-2 host-bound credential to ``password.enc``.
+def seal_password_to_path(password: str, destination: Path) -> Path:
+    """Atomically write a version-2 host-bound credential to *destination*.
 
     The machine ID is host binding, not a secret: any process with same-user
     access (and root) can derive this key. Use systemd credentials where its
@@ -115,9 +115,16 @@ def seal_password_to_disk(password: str, config_dir: Path) -> Path:
         "machine_id_sha256": _machine_id_digest(machine_id),
         "ciphertext": base64.b64encode(bytes(ciphertext)).decode("ascii"),
     }
-    ensure_private_dir(config_dir)
-    enc_path = config_dir / paths.PASSWORD_ENC_NAME
-    atomic_write_text(enc_path, json.dumps(envelope, indent=2) + "\n")
+    ensure_private_dir(destination.parent)
+    atomic_write_text(destination, json.dumps(envelope, indent=2) + "\n")
+    return destination
+
+
+def seal_password_to_disk(password: str, config_dir: Path) -> Path:
+    """Write the live v2 credential and finish any legacy-pair migration."""
+    enc_path = seal_password_to_path(
+        password, config_dir / paths.PASSWORD_ENC_NAME
+    )
 
     # A successful v2 replace is the migration commit point. The legacy salt
     # is no longer needed, so remove it only afterwards.

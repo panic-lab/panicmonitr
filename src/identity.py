@@ -212,3 +212,19 @@ def reset_password(
     meta = _seal(seed, new_password, key_path, meta_path)
     logger.info("Identity re-sealed under new password")
     return meta
+
+
+def seal_identity_seed(
+    seed: bytes,
+    password: str,
+    key_path: Path,
+    meta_path: Path,
+) -> IdentityMeta:
+    """Seal an already-validated seed to explicit candidate paths."""
+    if len(seed) != SECRET_KEY_LENGTH:
+        raise ValueError(f"seed must be {SECRET_KEY_LENGTH} bytes")
+    if len(password) < MIN_PASSWORD_LENGTH:
+        raise ValueError(
+            f"New password must be at least {MIN_PASSWORD_LENGTH} characters"
+        )
+    return _seal(seed, password, key_path, meta_path)

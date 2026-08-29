@@ -15,8 +15,12 @@ import getpass
 import os
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
+import time
+import uuid
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
 
@@ -29,10 +33,11 @@ from src.deployment import (
     SERVICE_NAME,
     DeploymentContext,
     DeploymentError,
+    DeploymentManifest,
     probe_systemd_credentials,
 )
-from src.fileutil import ensure_private_dir
-from src.identity import unlock_identity
+from src.fileutil import atomic_write_bytes, atomic_write_text, ensure_private_dir
+from src.identity import seal_identity_seed, unlock_identity
 from src.sysenv import system_env
 
 
@@ -70,7 +75,331 @@ LEGACY_PATHS = [
 def _systemctl(*args: str, system: bool) -> subprocess.CompletedProcess:
     cmd = ["systemctl"] + ([] if system else ["--user"]) + list(args)
     logger.debug("[install-service] $ {}", " ".join(cmd))
-    return subprocess.run(cmd, check=False, env=system_env())
+    try:
+        return subprocess.run(
+            cmd,
+            check=False,
+            capture_output=True,
+            text=True,
+            env=system_env(),
+        )
+    except OSError as exc:
+        return subprocess.CompletedProcess(
+            cmd,
+            127,
+            stdout="",
+            stderr=f"could not execute systemctl: {exc}",
+        )
+
+
+@dataclass(frozen=True)
+class _FileSnapshot:
+    existed: bool
+    data: bytes
+    mode: int
+
+
+@dataclass
+class _StagedFile:
+    target: Path
+    candidate: Path
+    snapshot: _FileSnapshot
+    mode: int
+    private_parent: bool
+    activated: bool = False
+
+
+class _FileTransaction:
+    """Stage same-filesystem replacements and restore exact prior contents."""
+
+    def __init__(self) -> None:
+        self.files: list[_StagedFile] = []
+        self._token = uuid.uuid4().hex
+
+    def stage_path(
+        self,
+        target: Path,
+        *,
+        mode: int,
+        private_parent: bool = True,
+    ) -> Path:
+        if any(item.target == target for item in self.files):
+            raise RuntimeError(f"transaction target staged twice: {target}")
+        if target.exists():
+            snapshot = _FileSnapshot(
+                True,
+                target.read_bytes(),
+                stat.S_IMODE(target.stat().st_mode),
+            )
+        else:
+            snapshot = _FileSnapshot(False, b"", mode)
+        if private_parent:
+            ensure_private_dir(target.parent)
+        else:
+            target.parent.mkdir(parents=True, exist_ok=True)
+        candidate = target.parent / (
+            f"{target.stem}-transaction-{self._token}{target.suffix}"
+        )
+        try:
+            candidate.unlink()
+        except FileNotFoundError:
+            pass
+        self.files.append(
+            _StagedFile(target, candidate, snapshot, mode, private_parent)
+        )
+        return candidate
+
+    def stage_bytes(
+        self,
+        target: Path,
+        data: bytes,
+        *,
+        mode: int,
+        private_parent: bool = True,
+    ) -> Path:
+        candidate = self.stage_path(
+            target, mode=mode, private_parent=private_parent
+        )
+        atomic_write_bytes(
+            candidate,
+            data,
+            mode=mode,
+            private_parent=private_parent,
+        )
+        return candidate
+
+    def stage_text(
+        self,
+        target: Path,
+        data: str,
+        *,
+        mode: int,
+        private_parent: bool = True,
+    ) -> Path:
+        return self.stage_bytes(
+            target,
+            data.encode("utf-8"),
+            mode=mode,
+            private_parent=private_parent,
+        )
+
+    def activate(self) -> None:
+        for item in self.files:
+            if not item.candidate.is_file():
+                raise RuntimeError(
+                    f"transaction candidate was not created: {item.candidate}"
+                )
+            os.replace(item.candidate, item.target)
+            item.activated = True
+            os.chmod(item.target, item.mode)
+
+    def rollback(self) -> None:
+        errors: list[str] = []
+        for item in reversed(self.files):
+            try:
+                if item.activated:
+                    if item.snapshot.existed:
+                        atomic_write_bytes(
+                            item.target,
+                            item.snapshot.data,
+                            mode=item.snapshot.mode,
+                            private_parent=item.private_parent,
+                        )
+                    else:
+                        item.target.unlink(missing_ok=True)
+                item.candidate.unlink(missing_ok=True)
+            except Exception as exc:
+                errors.append(f"{item.target}: {exc}")
+        if errors:
+            raise RuntimeError("file rollback failed: " + "; ".join(errors))
+
+    def commit(self) -> None:
+        for item in self.files:
+            item.candidate.unlink(missing_ok=True)
+
+
+def _validate_unit(candidate: Path, *, system: bool) -> None:
+    binary = shutil.which("systemd-analyze")
+    if binary is None:
+        raise RuntimeError(
+            "systemd-analyze is required to validate the staged service unit"
+        )
+    command = [binary]
+    if not system:
+        command.append("--user")
+    command += ["verify", str(candidate)]
+    proc = subprocess.run(
+        command,
+        check=False,
+        capture_output=True,
+        text=True,
+        env=system_env(),
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "no diagnostics").strip()
+        raise RuntimeError(
+            f"staged unit validation failed (exit {proc.returncode}): {detail}"
+        )
+
+
+def _healthcheck_env(context: DeploymentContext) -> dict[str, str]:
+    environment = system_env()
+    environment[paths.ENV_CONFIG_DIR] = str(context.config_dir)
+    environment[paths.ENV_DATA_DIR] = str(context.data_dir)
+    return environment
+
+
+def _wait_for_health(
+    context: DeploymentContext, *, timeout: float = 30.0
+) -> tuple[bool, str]:
+    deadline = time.monotonic() + timeout
+    last_detail = "healthcheck did not run"
+    while True:
+        try:
+            proc = subprocess.run(
+                [*context.executable_argv, "--healthcheck"],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=min(5.0, max(0.1, timeout)),
+                env=_healthcheck_env(context),
+            )
+            if proc.returncode == 0:
+                return True, (proc.stdout or "healthy").strip()
+            last_detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            last_detail = str(exc)
+        if time.monotonic() >= deadline:
+            return False, last_detail
+        time.sleep(min(0.5, max(0.0, deadline - time.monotonic())))
+
+
+def _diagnostic_hint(text: str) -> str | None:
+    upper = text.upper()
+    if "243/CREDENTIALS" in upper or "STATUS=243" in upper:
+        return (
+            "credential setup failed (243/CREDENTIALS); the encrypted credential "
+            "does not match this manager scope. Re-run an explicit credential "
+            "rotation after checking the systemd-creds probe."
+        )
+    if "218/CAPABILITIES" in upper or "STATUS=218" in upper:
+        return (
+            "service capability setup failed (218/CAPABILITIES); this manager "
+            "cannot apply one of the system-only hardening directives."
+        )
+    if "226/NAMESPACE" in upper or "STATUS=226" in upper:
+        return (
+            "service namespace setup failed (226/NAMESPACE); verify that the "
+            "configured state paths exist and are accessible in this scope."
+        )
+    return None
+
+
+def _service_diagnostics(context: DeploymentContext) -> str:
+    show = _systemctl(
+        "show",
+        SERVICE_NAME,
+        "--property=ActiveState,SubState,Result,ExecMainCode,ExecMainStatus",
+        system=context.system,
+    )
+    journal_command = ["journalctl"]
+    if not context.system:
+        journal_command.append("--user")
+    journal_command += [
+        "-u",
+        SERVICE_NAME,
+        "-n",
+        "40",
+        "--no-pager",
+        "--output=short-monotonic",
+    ]
+    try:
+        journal = subprocess.run(
+            journal_command,
+            check=False,
+            capture_output=True,
+            text=True,
+            env=system_env(),
+        )
+        journal_text = journal.stdout or journal.stderr or "journal unavailable"
+    except OSError as exc:
+        journal_text = f"journal unavailable: {exc}"
+    show_text = show.stdout or show.stderr or "systemctl show unavailable"
+    combined = f"systemctl show:\n{show_text.strip()}\nrecent journal:\n{journal_text.strip()}"
+    hint = _diagnostic_hint(combined)
+    if hint:
+        combined += f"\naction: {hint}"
+    return combined
+
+
+def _rollback_service(
+    context: DeploymentContext,
+    transaction: _FileTransaction,
+    *,
+    fresh: bool,
+) -> bool:
+    """Restore files and either remove a fresh unit or recover the old one."""
+    ok = True
+    stopped = _systemctl("stop", SERVICE_NAME, system=context.system)
+    if stopped.returncode != 0:
+        print("Warning: failed to stop rejected service during rollback.", file=sys.stderr)
+        ok = False
+    if fresh:
+        disabled = _systemctl("disable", SERVICE_NAME, system=context.system)
+        if disabled.returncode != 0:
+            print("Warning: failed to disable rejected fresh service.", file=sys.stderr)
+            ok = False
+    try:
+        transaction.rollback()
+    except RuntimeError as exc:
+        print(f"Rollback file restoration failed: {exc}", file=sys.stderr)
+        ok = False
+    reload_result = _systemctl("daemon-reload", system=context.system)
+    if reload_result.returncode != 0:
+        print("Rollback daemon-reload failed.", file=sys.stderr)
+        ok = False
+    if not fresh:
+        restarted = _systemctl("restart", SERVICE_NAME, system=context.system)
+        if restarted.returncode != 0:
+            print("Rollback could not restart the previous service.", file=sys.stderr)
+            return False
+        healthy, reason = _wait_for_health(context)
+        if not healthy:
+            print(
+                f"Rollback restored files but the previous service is unhealthy: {reason}",
+                file=sys.stderr,
+            )
+            return False
+        print("Rollback restored and verified the previous service.", file=sys.stderr)
+    return ok
+
+
+def _remove_stale_credentials(
+    context: DeploymentContext,
+    *,
+    old_backend: str | None,
+    new_backend: str,
+    machine_credential_replaced: bool,
+) -> None:
+    stale: list[Path] = []
+    if old_backend is not None and old_backend != new_backend:
+        if old_backend == "systemd-creds":
+            stale.append(context.config_dir / "password.cred")
+        elif old_backend == "machine-id":
+            stale.extend(
+                (
+                    context.config_dir / paths.PASSWORD_ENC_NAME,
+                    context.config_dir / paths.PASSWORD_SALT_NAME,
+                )
+            )
+    elif new_backend == "machine-id" and machine_credential_replaced:
+        # Finishes a successful legacy two-file migration.
+        stale.append(context.config_dir / paths.PASSWORD_SALT_NAME)
+    for path in stale:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            print(f"Warning: could not remove stale credential {path}: {exc}", file=sys.stderr)
 
 
 def _systemd_quote(value: str | Path, *, exec_argument: bool = False) -> str:
@@ -81,6 +410,15 @@ def _systemd_quote(value: str | Path, *, exec_argument: bool = False) -> str:
         escaped = escaped.replace("$", "$$")
     escaped = escaped.replace("\n", "\\n").replace("\r", "\\r")
     return f'"{escaped}"'
+
+
+def _systemd_path(value: str | Path) -> str:
+    """Escape a path for directives that do not accept shell-style quotes."""
+    escaped = str(value).replace("%", "%%")
+    escaped = escaped.replace("\\", "\\x5c").replace('"', "\\x22")
+    escaped = escaped.replace(" ", "\\x20").replace("\t", "\\x09")
+    escaped = escaped.replace("\n", "\\x0a").replace("\r", "\\x0d")
+    return escaped
 
 
 def _render_unit(
@@ -95,9 +433,11 @@ def _render_unit(
     template = TEMPLATE_PATH.read_text()
 
     if password_backend == "systemd-creds" and credential_file is not None:
-        credential_directive = "LoadCredentialEncrypted=" + _systemd_quote(
-            f"panic-monitor-password:{credential_file}"
-        ) + "\n"
+        credential_directive = (
+            "LoadCredentialEncrypted=panic-monitor-password:"
+            + _systemd_path(credential_file)
+            + "\n"
+        )
         password_env_directive = ""
     elif password_backend == "env":
         credential_directive = ""
@@ -159,10 +499,10 @@ def _render_unit(
         password_backend=_systemd_quote(password_backend, exec_argument=True),
         config_environment=_systemd_quote(f"PANIC_MONITOR_CONFIG_DIR={config_dir}"),
         data_environment=_systemd_quote(f"PANIC_MONITOR_DATA_DIR={data_dir}"),
-        working_dir=_systemd_quote(config_dir),
+        working_dir=_systemd_path(config_dir),
         credential_directive=credential_directive,
         password_env_directive=password_env_directive,
-        read_write_paths=" ".join((_systemd_quote(config_dir), _systemd_quote(data_dir))),
+        read_write_paths=" ".join((_systemd_path(config_dir), _systemd_path(data_dir))),
         wanted_by="multi-user.target" if system else "default.target",
         extra_hardening=extra_hardening,
     )
@@ -213,8 +553,9 @@ def install_service(
     force: bool = False,
     password_backend: str | None = None,
     rotate_password: bool = False,
+    rotation_only: bool = False,
 ) -> int:
-    """Render and activate a service in one validated deployment scope."""
+    """Transactionally install, re-render, rotate, or switch a service."""
     try:
         context = DeploymentContext.create(system=system)
     except DeploymentError as exc:
@@ -245,6 +586,20 @@ def install_service(
         installed = context.load_manifest(bootstrap_unit=True)
     except DeploymentError as exc:
         print(str(exc), file=sys.stderr)
+        return 1
+    if rotation_only and installed is None:
+        print(
+            "No installed deployment to rotate. Run --install-service first.",
+            file=sys.stderr,
+        )
+        return 1
+    if installed is not None and not context.unit_path.exists():
+        print(
+            f"Deployment manifest exists at {context.manifest_path}, but the unit "
+            f"is missing at {context.unit_path}; repair or remove the incomplete "
+            "deployment before installing.",
+            file=sys.stderr,
+        )
         return 1
 
     explicit_backend = password_backend is not None
@@ -283,7 +638,7 @@ def install_service(
     data_dir = context.data_dir
 
     # Prompt and prove that the supplied password unlocks this identity before
-    # any credential or unit is provisioned.
+    # any candidate credential or unit is provisioned.
     credential_file: Path | None = None
     password: str | None = None
     if password_backend == "systemd-creds":
@@ -320,64 +675,114 @@ def install_service(
             )
             return 1
 
-        if password_backend == "systemd-creds":
-            assert credential_file is not None
-            try:
-                _encrypt_credential(password, credential_file, system=context.system)
-            except RuntimeError as exc:
-                print(str(exc), file=sys.stderr)
-                return 1
-            print(f"Encrypted credential written to {credential_file}")
-        else:
-            from src.password import seal_password_to_disk
-
-            try:
-                seal_password_to_disk(password, config_dir)
-            except RuntimeError as exc:
-                print(str(exc), file=sys.stderr)
-                return 1
-            print(
-                f"Encrypted credential written to "
-                f"{config_dir / paths.PASSWORD_ENC_NAME}"
-            )
-
-    content = _render_unit(
-        exec_start=context.executable_argv,
-        config_dir=config_dir,
-        data_dir=data_dir,
-        password_backend=password_backend,
-        credential_file=credential_file,
-        system=context.system,
-    )
-    context.unit_path.parent.mkdir(parents=True, exist_ok=True)
+    fresh = not context.unit_path.exists()
     ensure_private_dir(config_dir)
     ensure_private_dir(data_dir)
-    context.unit_path.write_text(content)
-    print(f"Wrote {context.unit_path}")
+    context.unit_path.parent.mkdir(parents=True, exist_ok=True)
+    transaction = _FileTransaction()
+    machine_credential_replaced = False
+    try:
+        if password is not None:
+            if password_backend == "systemd-creds":
+                assert credential_file is not None
+                candidate = transaction.stage_path(
+                    credential_file, mode=0o600, private_parent=True
+                )
+                _encrypt_credential(password, candidate, system=context.system)
+            else:
+                from src.password import seal_password_to_path
+
+                credential_file = config_dir / paths.PASSWORD_ENC_NAME
+                candidate = transaction.stage_path(
+                    credential_file, mode=0o600, private_parent=True
+                )
+                seal_password_to_path(password, candidate)
+                machine_credential_replaced = True
+
+        content = _render_unit(
+            exec_start=context.executable_argv,
+            config_dir=config_dir,
+            data_dir=data_dir,
+            password_backend=password_backend,
+            credential_file=(
+                config_dir / "password.cred"
+                if password_backend == "systemd-creds"
+                else None
+            ),
+            system=context.system,
+        )
+        unit_candidate = transaction.stage_text(
+            context.unit_path,
+            content,
+            mode=0o644,
+            private_parent=False,
+        )
+        manifest = DeploymentManifest.create(
+            system=context.system, backend=password_backend
+        )
+        transaction.stage_text(
+            context.manifest_path,
+            manifest.to_json(),
+            mode=0o600,
+            private_parent=True,
+        )
+        _validate_unit(unit_candidate, system=context.system)
+    except Exception as exc:
+        try:
+            transaction.rollback()
+        except RuntimeError as rollback_exc:
+            print(f"Candidate cleanup failed: {rollback_exc}", file=sys.stderr)
+        print(f"Service candidate staging failed: {exc}", file=sys.stderr)
+        return 1
 
     was_active = (
-        _systemctl(
-            "is-active", "--quiet", SERVICE_NAME, system=context.system
-        ).returncode
+        _systemctl("is-active", "--quiet", SERVICE_NAME, system=context.system).returncode
         == 0
     )
-    if _systemctl("daemon-reload", system=context.system).returncode != 0:
-        print("daemon-reload failed", file=sys.stderr)
-        return 1
-    if _systemctl("enable", SERVICE_NAME, system=context.system).returncode != 0:
-        print(f"Failed to enable {SERVICE_NAME}", file=sys.stderr)
-        return 1
-    if _systemctl("restart", SERVICE_NAME, system=context.system).returncode != 0:
-        print(f"Failed to (re)start {SERVICE_NAME}", file=sys.stderr)
-        return 1
-
+    failure: str | None = None
     try:
-        context.save_manifest(password_backend)
-    except (OSError, DeploymentError) as exc:
-        print(f"Failed to persist deployment manifest: {exc}", file=sys.stderr)
+        transaction.activate()
+        reload_result = _systemctl("daemon-reload", system=context.system)
+        if reload_result.returncode != 0:
+            failure = "systemd daemon-reload rejected the candidate unit"
+        if failure is None:
+            action = "start" if fresh else "restart"
+            activation = _systemctl(action, SERVICE_NAME, system=context.system)
+            if activation.returncode != 0:
+                failure = f"systemctl {action} failed"
+        if failure is None:
+            healthy, detail = _wait_for_health(context)
+            if not healthy:
+                failure = f"readiness timed out after 30 seconds: {detail}"
+        if failure is None and fresh:
+            enabled = _systemctl("enable", SERVICE_NAME, system=context.system)
+            if enabled.returncode != 0:
+                failure = "service became healthy but could not be enabled"
+    except Exception as exc:
+        failure = f"candidate activation failed: {exc}"
+
+    if failure is not None:
+        print(f"Service transaction failed: {failure}", file=sys.stderr)
+        print(_service_diagnostics(context), file=sys.stderr)
+        recovered = _rollback_service(context, transaction, fresh=fresh)
+        if not recovered:
+            print(
+                "Automatic rollback did not recover a healthy previous service; "
+                "inspect the diagnostics above.",
+                file=sys.stderr,
+            )
         return 1
 
-    action = "restarted (upgrade)" if was_active else "enabled and started"
+    transaction.commit()
+    _remove_stale_credentials(
+        context,
+        old_backend=installed.credential_backend if installed else None,
+        new_backend=password_backend,
+        machine_credential_replaced=machine_credential_replaced,
+    )
+    action = "restarted (upgrade)" if not fresh and was_active else (
+        "started (previously inactive)" if not fresh else "enabled and started"
+    )
     print(f"\n{SERVICE_NAME} {action} ({context.mode} mode).")
     print(f"  state config: {config_dir}")
     print(f"  state data:   {data_dir}")
@@ -389,6 +794,121 @@ def install_service(
     return 0
 
 
+def reset_deployed_password(
+    old_password: str,
+    new_password: str,
+    *,
+    identity_path: Path,
+    identity_meta_path: Path,
+    system: bool | None = None,
+) -> int | None:
+    """Reset identity and unattended credential as one service transaction.
+
+    Returns ``None`` when no service deployment exists, allowing the CLI to use
+    its direct (non-service) reset path.
+    """
+    try:
+        context = DeploymentContext.create(system=system)
+        installed = context.load_manifest(bootstrap_unit=True)
+    except DeploymentError as exc:
+        print(f"Cannot reset deployed password: {exc}", file=sys.stderr)
+        return 1
+    if installed is None and not context.unit_path.exists():
+        return None
+    if installed is None or not context.unit_path.exists():
+        print(
+            "Deployment state is incomplete (unit or manifest is missing); "
+            "repair it with --install-service --force before resetting the password.",
+            file=sys.stderr,
+        )
+        return 1
+    if identity_path != context.identity_path or identity_meta_path != context.identity_meta_path:
+        print(
+            "A service password reset must use the identity paths recorded by the "
+            f"deployment ({context.identity_path} and {context.identity_meta_path}).",
+            file=sys.stderr,
+        )
+        return 1
+    try:
+        seed, _meta = unlock_identity(
+            old_password, identity_path, identity_meta_path
+        )
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"Current password validation failed: {exc}", file=sys.stderr)
+        return 1
+
+    transaction = _FileTransaction()
+    machine_credential_replaced = False
+    try:
+        key_candidate = transaction.stage_path(
+            identity_path, mode=0o600, private_parent=True
+        )
+        meta_candidate = transaction.stage_path(
+            identity_meta_path, mode=0o600, private_parent=True
+        )
+        seal_identity_seed(seed, new_password, key_candidate, meta_candidate)
+
+        if installed.credential_backend == "systemd-creds":
+            credential_target = context.config_dir / "password.cred"
+            credential_candidate = transaction.stage_path(
+                credential_target, mode=0o600, private_parent=True
+            )
+            _encrypt_credential(
+                new_password, credential_candidate, system=context.system
+            )
+        else:
+            from src.password import seal_password_to_path
+
+            credential_target = context.config_dir / paths.PASSWORD_ENC_NAME
+            credential_candidate = transaction.stage_path(
+                credential_target, mode=0o600, private_parent=True
+            )
+            seal_password_to_path(new_password, credential_candidate)
+            machine_credential_replaced = True
+    except Exception as exc:
+        try:
+            transaction.rollback()
+        except RuntimeError as rollback_exc:
+            print(f"Candidate cleanup failed: {rollback_exc}", file=sys.stderr)
+        print(f"Password reset staging failed: {exc}", file=sys.stderr)
+        return 1
+
+    failure: str | None = None
+    try:
+        transaction.activate()
+        restarted = _systemctl("restart", SERVICE_NAME, system=context.system)
+        if restarted.returncode != 0:
+            failure = "service restart failed with the candidate password"
+        else:
+            healthy, detail = _wait_for_health(context)
+            if not healthy:
+                failure = f"candidate password failed readiness: {detail}"
+    except Exception as exc:
+        failure = f"password reset activation failed: {exc}"
+
+    if failure is not None:
+        print(f"Password reset transaction failed: {failure}", file=sys.stderr)
+        print(_service_diagnostics(context), file=sys.stderr)
+        recovered = _rollback_service(context, transaction, fresh=False)
+        if not recovered:
+            print(
+                "The previous identity and credential were restored, but service "
+                "recovery could not be verified.",
+                file=sys.stderr,
+            )
+        return 1
+
+    transaction.commit()
+    _remove_stale_credentials(
+        context,
+        old_backend=installed.credential_backend,
+        new_backend=installed.credential_backend,
+        machine_credential_replaced=machine_credential_replaced,
+    )
+    print("Password updated transactionally; the service is healthy.")
+    return 0
+
+
 def uninstall_service(*, system: bool | None = None) -> int:
     try:
         context = DeploymentContext.create(system=system)
@@ -396,12 +916,27 @@ def uninstall_service(*, system: bool | None = None) -> int:
         print(f"Invalid service scope: {exc}", file=sys.stderr)
         return 1
 
-    _systemctl("disable", "--now", SERVICE_NAME, system=context.system)
-    if context.unit_path.exists():
-        context.unit_path.unlink()
-        print(f"Removed {context.unit_path}")
-    _systemctl("daemon-reload", system=context.system)
-    return 0
+    failed = False
+    disabled = _systemctl("disable", "--now", SERVICE_NAME, system=context.system)
+    if disabled.returncode != 0:
+        print(f"Failed to disable and stop {SERVICE_NAME}.", file=sys.stderr)
+        failed = True
+    for removable in (context.unit_path, context.manifest_path):
+        try:
+            if removable.exists():
+                removable.unlink()
+                print(f"Removed {removable}")
+        except OSError as exc:
+            print(f"Failed to remove {removable}: {exc}", file=sys.stderr)
+            failed = True
+    reloaded = _systemctl("daemon-reload", system=context.system)
+    if reloaded.returncode != 0:
+        print("daemon-reload failed after uninstall.", file=sys.stderr)
+        failed = True
+    _systemctl("reset-failed", SERVICE_NAME, system=context.system)
+    if not failed:
+        print("Service removed; identity, application state, and credentials were preserved.")
+    return 1 if failed else 0
 
 
 # ---------------------------------------------------------------------------

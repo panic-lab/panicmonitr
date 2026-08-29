@@ -18,6 +18,7 @@ from src import IST, paths
 from src import control_client
 from src.__about__ import __version__
 from src.engine import MonitorEngine
+from src.errors import EX_CONFIG, DaemonConfigurationError
 from src.history import (
     DEFAULT_RETAIN_DAYS,
     DEFAULT_WINDOWS,
@@ -94,7 +95,7 @@ _COMMAND_DESTS = (
     "uptime", "history", "test_webhook", "fetch_dashboard",
     "daemon", "tui",
     "install_service", "uninstall_service", "migrate", "rotate_credential",
-    "selftest",
+    "selftest", "healthcheck",
 )
 
 
@@ -152,6 +153,7 @@ def parse_args() -> argparse.Namespace:
     g_svc.add_argument("--uninstall-service", action="store_true", help="Disable and remove the systemd unit")
     g_svc.add_argument("--migrate", action="store_true", help="Copy state files from legacy locations (CWD, /etc, /var/lib) into XDG paths")
     g_svc.add_argument("--rotate-credential", action="store_true", help="Re-encrypt the stored credential under the current backend (does not touch the seed)")
+    g_svc.add_argument("--healthcheck", action="store_true", help="Exit successfully only when the daemon control socket answers")
     # Hidden: import + exercise native deps and exit 0. Used by CI to verify a
     # frozen onefile binary actually bundled its compiled extensions.
     g_svc.add_argument("--selftest", action="store_true", help=argparse.SUPPRESS)
@@ -264,7 +266,7 @@ def _socket_err(exc: control_client.ControlClientError) -> int:
 _password_backend_override: str | None = None
 
 
-def _prompt_password(prompt: str = "Password: ") -> str:
+def _prompt_password(prompt: str = "Password: ", *, exit_code: int = 1) -> str:
     """Acquire the identity password via the configured backend.
 
     Honors ``--password-from``/``$PANIC_MONITOR_PASSWORD_FROM`` when set, else
@@ -281,9 +283,9 @@ def _prompt_password(prompt: str = "Password: ") -> str:
                 return getpass.getpass(prompt)
             except (EOFError, KeyboardInterrupt):
                 print("\nAborted.")
-                sys.exit(1)
+                sys.exit(exit_code)
         print(f"Password error: {exc}", file=sys.stderr)
-        sys.exit(1)
+        sys.exit(exit_code)
 
 
 def _interactive_password(prompt: str) -> str:
@@ -321,23 +323,23 @@ def _identity_node_id_or_exit(identity_path: Path, meta_path: Path) -> str:
 
 
 def _unlock_or_exit(
-    identity_path: Path, meta_path: Path
+    identity_path: Path, meta_path: Path, *, exit_code: int = 1
 ) -> tuple[bytes, str]:
     """Prompt for password and unlock the sealed identity. Exits on failure."""
     if not is_sealed(identity_path, meta_path):
         print(
             f"Identity is not sealed. Run `--init` first to create or seal your secret.key."
         )
-        sys.exit(1)
-    password = _prompt_password("Enter password: ")
+        sys.exit(exit_code)
+    password = _prompt_password("Enter password: ", exit_code=exit_code)
     try:
         seed, meta = unlock_identity(password, identity_path, meta_path)
     except ValueError as exc:
         print(f"Unlock failed: {exc}")
-        sys.exit(1)
+        sys.exit(exit_code)
     except FileNotFoundError as exc:
         print(f"Unlock failed: {exc}")
-        sys.exit(1)
+        sys.exit(exit_code)
     return seed, meta.node_id
 
 
@@ -358,7 +360,7 @@ def _wipe_legacy_artifacts() -> None:
             print(f"  failed to remove {p}: {exc}")
 
 
-def _guard_legacy(force_fresh: bool) -> None:
+def _guard_legacy(force_fresh: bool, *, exit_code: int = 1) -> None:
     """Refuse to touch pre-flat-peer artifacts unless ``--force-fresh``."""
     stale = _legacy_artifacts_present()
     if not stale:
@@ -374,7 +376,7 @@ def _guard_legacy(force_fresh: bool) -> None:
         "\nThese are no longer used. Re-run with --force-fresh to wipe them and start fresh.\n"
         "Your new identity (secret.key/.meta) and log (log.jsonl) will NOT be touched."
     )
-    sys.exit(1)
+    sys.exit(exit_code)
 
 
 # ---------------------------------------------------------------------------
@@ -407,9 +409,11 @@ def _build_trust(
 # ---------------------------------------------------------------------------
 
 async def run_daemon(engine: MonitorEngine) -> None:
-    await engine.init()
-    await engine.shutdown_event.wait()
-    await engine.shutdown()
+    try:
+        await engine.init()
+        await engine.shutdown_event.wait()
+    finally:
+        await engine.shutdown()
 
 
 async def run_tui(engine: MonitorEngine) -> None:
@@ -531,11 +535,28 @@ def _run_selftest() -> None:
     sys.exit(0)
 
 
+def _run_healthcheck() -> int:
+    """Return success only after a real request over the control socket."""
+    try:
+        response = control_client.get("/v1/identity", timeout=2.0)
+    except (OSError, TimeoutError, control_client.ControlClientError) as exc:
+        print(f"unhealthy: control socket did not answer: {exc}", file=sys.stderr)
+        return 1
+    if not isinstance(response, dict) or not response.get("node_id"):
+        print("unhealthy: control socket returned an invalid identity response", file=sys.stderr)
+        return 1
+    print("healthy")
+    return 0
+
+
 def cli_main() -> None:
     args = parse_args()
 
     if args.selftest:
         _run_selftest()
+
+    if args.healthcheck:
+        sys.exit(_run_healthcheck())
 
     # Propagate the password-backend selection down to _prompt_password.
     global _password_backend_override
@@ -563,11 +584,19 @@ def cli_main() -> None:
         if args.uninstall_service:
             sys.exit(uninstall_service(system=system_flag))
 
+        if args.install_service and args.rotate_password:
+            print(
+                "Warning: --install-service --rotate-password is deprecated; "
+                "use --rotate-credential instead.",
+                file=sys.stderr,
+            )
+
         rc = install_service(
             system=system_flag,
             force=args.force,
             password_backend=backend,
             rotate_password=args.rotate_password or args.rotate_credential,
+            rotation_only=args.rotate_password or args.rotate_credential,
         )
         sys.exit(rc)
 
@@ -635,6 +664,23 @@ def cli_main() -> None:
             print(f"Unlock failed: {exc}")
             sys.exit(1)
         new = _prompt_new_password("password")
+        if args.system and args.user:
+            print("Cannot pass both --system and --user.", file=sys.stderr)
+            sys.exit(2)
+        reset_system: bool | None = (
+            True if args.system else False if args.user else None
+        )
+        from src.service_install import reset_deployed_password
+
+        deployed_result = reset_deployed_password(
+            old,
+            new,
+            identity_path=args.identity,
+            identity_meta_path=args.identity_meta,
+            system=reset_system,
+        )
+        if deployed_result is not None:
+            sys.exit(deployed_result)
         try:
             meta = reset_password(old, new, args.identity, args.identity_meta)
         except ValueError as exc:
@@ -1097,44 +1143,57 @@ def cli_main() -> None:
         return
 
     # --- Daemon / TUI / Send ---------------------------------------------
-    _guard_legacy(args.force_fresh)
-    seed, node_id = _unlock_or_exit(args.identity, args.identity_meta)
-    configure_logging(tui=args.tui, debug=args.debug)
-    log, trust = _build_trust(seed, node_id, args.log_path, args.peers)
-    history = HistoryStore(args.history_db, retain_days=args.retain_days)
-    notifier = build_notifier(args.webhook_url)
-
-    engine = MonitorEngine(
-        secret_key=seed,
-        node_id=node_id,
-        peers_path=args.peers,
-        log_path=args.log_path,
-        trust=trust,
-        log=log,
-        history=history,
-        interval_seconds=args.interval,
-        notifier=notifier,
-        down_after=args.down_after,
-        up_after=args.up_after,
-        flap_min_dwell_seconds=args.flap_min_dwell,
-        status_bind=args.status_bind,
-        push_to=args.push_to or [],
-        role=NodeRole(args.role),
-        stats_interval_seconds=args.stats_interval,
-        logstore_path=args.logstore_db,
-        dashboard_port=args.dashboard_port,
-        include_docker=not args.no_docker,
-        refresh_after_failures=args.refresh_after_failures,
-        refresh_cooldown_seconds=args.refresh_cooldown,
-        identity_path=args.identity,
-        meta_path=args.identity_meta,
+    daemon_exit = EX_CONFIG if args.daemon else 1
+    _guard_legacy(args.force_fresh, exit_code=daemon_exit)
+    seed, node_id = _unlock_or_exit(
+        args.identity, args.identity_meta, exit_code=daemon_exit
     )
+    configure_logging(tui=args.tui, debug=args.debug)
+    try:
+        log, trust = _build_trust(seed, node_id, args.log_path, args.peers)
+        history = HistoryStore(args.history_db, retain_days=args.retain_days)
+        notifier = build_notifier(args.webhook_url)
+
+        engine = MonitorEngine(
+            secret_key=seed,
+            node_id=node_id,
+            peers_path=args.peers,
+            log_path=args.log_path,
+            trust=trust,
+            log=log,
+            history=history,
+            interval_seconds=args.interval,
+            notifier=notifier,
+            down_after=args.down_after,
+            up_after=args.up_after,
+            flap_min_dwell_seconds=args.flap_min_dwell,
+            status_bind=args.status_bind,
+            push_to=args.push_to or [],
+            role=NodeRole(args.role),
+            stats_interval_seconds=args.stats_interval,
+            logstore_path=args.logstore_db,
+            dashboard_port=args.dashboard_port,
+            include_docker=not args.no_docker,
+            refresh_after_failures=args.refresh_after_failures,
+            refresh_cooldown_seconds=args.refresh_cooldown,
+            identity_path=args.identity,
+            meta_path=args.identity_meta,
+        )
+    except Exception as exc:
+        if args.daemon:
+            print(f"Daemon configuration error: {exc}", file=sys.stderr)
+            sys.exit(EX_CONFIG)
+        raise
 
     if args.fetch_dashboard:
         rc = asyncio.run(run_fetch_dashboard(engine, args.fetch_dashboard))
         sys.exit(rc)
     elif args.daemon:
-        asyncio.run(run_daemon(engine))
+        try:
+            asyncio.run(run_daemon(engine))
+        except DaemonConfigurationError as exc:
+            print(f"Daemon configuration error: {exc}", file=sys.stderr)
+            sys.exit(EX_CONFIG)
     else:
         asyncio.run(run_tui(engine))
 
