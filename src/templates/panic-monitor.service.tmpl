@@ -28,8 +28,8 @@ ExecStart={exec_start} --daemon \
     --logstore-db   {logstore_db} \
     --password-from {password_backend}
 
-Environment=PANIC_MONITOR_CONFIG_DIR={config_dir}
-Environment=PANIC_MONITOR_DATA_DIR={data_dir}
+Environment={config_environment}
+Environment={data_environment}
 
 WorkingDirectory={working_dir}
 Restart=on-failure
