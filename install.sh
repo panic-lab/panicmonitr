@@ -43,24 +43,39 @@ else
 fi
 
 TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT
+STAGED=""
+ROLLBACK_STAGED=""
+cleanup() {
+  [ -z "$STAGED" ] || [ ! -e "$STAGED" ] || rm -f "$STAGED"
+  [ -z "$ROLLBACK_STAGED" ] || [ ! -e "$ROLLBACK_STAGED" ] || rm -f "$ROLLBACK_STAGED"
+  rm -rf "$TMP"
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 info "Downloading ${ASSET} (${VERSION})..."
 dl "${BASE}/${ASSET}" "${TMP}/${ASSET}" || err "download failed: ${BASE}/${ASSET}"
 
-# --- verify checksum (best effort) -----------------------------------------
-if dl "${BASE}/checksums.txt" "${TMP}/checksums.txt" 2>/dev/null; then
-  EXPECTED="$(grep " ${ASSET}\$" "${TMP}/checksums.txt" | awk '{print $1}')"
-  if [ -n "$EXPECTED" ] && command -v sha256sum >/dev/null 2>&1; then
-    ACTUAL="$(sha256sum "${TMP}/${ASSET}" | awk '{print $1}')"
-    [ "$EXPECTED" = "$ACTUAL" ] || err "checksum mismatch (expected ${EXPECTED}, got ${ACTUAL})."
-    info "Checksum verified."
-  else
-    info "Skipping checksum verification (no entry or sha256sum unavailable)."
-  fi
-else
-  info "Warning: checksums.txt not found; skipping verification."
-fi
+# --- mandatory checksum verification --------------------------------------
+command -v sha256sum >/dev/null 2>&1 \
+  || err "sha256sum is required; refusing to install an unverified release."
+dl "${BASE}/checksums.txt" "${TMP}/checksums.txt" \
+  || err "checksums.txt is required; refusing to install an unverified release."
+EXPECTED="$(awk -v asset="$ASSET" '$2 == asset || $2 == "*" asset { print $1 }' "${TMP}/checksums.txt")"
+case "$EXPECTED" in
+  *[!0-9A-Fa-f]* | "")
+    err "checksums.txt has no valid SHA-256 entry for ${ASSET}."
+    ;;
+esac
+[ "${#EXPECTED}" -eq 64 ] \
+  || err "checksums.txt has a malformed SHA-256 entry for ${ASSET}."
+EXPECTED="$(printf '%s' "$EXPECTED" | tr 'A-F' 'a-f')"
+ACTUAL="$(sha256sum "${TMP}/${ASSET}" | awk '{print $1}')"
+[ "$EXPECTED" = "$ACTUAL" ] \
+  || err "checksum mismatch (expected ${EXPECTED}, got ${ACTUAL})."
+info "Checksum verified."
 
 # --- choose install directory ----------------------------------------------
 if [ -n "${PANIC_MONITOR_BINDIR:-}" ]; then
@@ -74,47 +89,119 @@ else
 fi
 
 mkdir -p "$BINDIR" || err "cannot create ${BINDIR}"
+DEST="${BINDIR}/panic-monitor"
 
 # Detect an existing install at the target path so we can report (and restart)
 # an upgrade rather than a fresh install.
 UPGRADE=0
-[ -e "${BINDIR}/panic-monitor" ] && UPGRADE=1
+[ -e "$DEST" ] && UPGRADE=1
 
-install -m755 "${TMP}/${ASSET}" "${BINDIR}/panic-monitor" \
-  || err "cannot install to ${BINDIR}; re-run with sudo, or set PANIC_MONITOR_BINDIR to a writable dir."
+# Snapshot service activity before changing the executable. Inactive services
+# stay inactive; an upgrade never re-renders a unit or changes its credentials.
+ACTIVE_USER=0
+ACTIVE_SYSTEM=0
+if command -v systemctl >/dev/null 2>&1; then
+  systemctl --user is-active --quiet panic-monitor.service >/dev/null 2>&1 \
+    && ACTIVE_USER=1 || :
+  if [ "$(id -u)" = "0" ]; then
+    systemctl is-active --quiet panic-monitor.service >/dev/null 2>&1 \
+      && ACTIVE_SYSTEM=1 || :
+  fi
+fi
+if [ "$UPGRADE" = "0" ] \
+  && { [ "$ACTIVE_USER" = "1" ] || [ "$ACTIVE_SYSTEM" = "1" ]; }; then
+  err "an active service uses ${DEST}, but no rollback binary exists there; stop the service and repair the installation first."
+fi
+
+# Stage on the destination filesystem, then smoke-test before replacement.
+STAGED="$(mktemp "${BINDIR}/.panic-monitor.new.XXXXXX")" \
+  || err "cannot create an upgrade candidate in ${BINDIR}."
+install -m755 "${TMP}/${ASSET}" "$STAGED" \
+  || err "cannot stage the verified binary in ${BINDIR}."
+"$STAGED" --version >/dev/null \
+  || err "the verified candidate failed its --version smoke test."
+"$STAGED" --selftest >/dev/null \
+  || err "the verified candidate failed its --selftest smoke test."
+
+if [ "$UPGRADE" = "1" ]; then
+  cp -p "$DEST" "${TMP}/panic-monitor.old" \
+    || err "cannot retain the installed binary for rollback."
+fi
+
+mv -f "$STAGED" "$DEST" \
+  || err "cannot atomically install to ${DEST}; check directory permissions."
+STAGED=""
+
+wait_for_health() {
+  attempts=0
+  while [ "$attempts" -lt 30 ]; do
+    "$DEST" --healthcheck >/dev/null 2>&1 && return 0
+    attempts=$((attempts + 1))
+    sleep 1
+  done
+  return 1
+}
+
+restart_active_services() {
+  if [ "$ACTIVE_USER" = "1" ]; then
+    info "Restarting the active user service..."
+    systemctl --user restart panic-monitor.service || return 1
+  fi
+  if [ "$ACTIVE_SYSTEM" = "1" ]; then
+    info "Restarting the active system service..."
+    systemctl restart panic-monitor.service || return 1
+  fi
+  if [ "$ACTIVE_USER" = "1" ] || [ "$ACTIVE_SYSTEM" = "1" ]; then
+    wait_for_health || return 1
+  fi
+  return 0
+}
+
+show_service_diagnostics() {
+  if [ "$ACTIVE_USER" = "1" ]; then
+    systemctl --user status --no-pager panic-monitor.service >&2 || :
+    journalctl --user -u panic-monitor.service -n 30 --no-pager >&2 || :
+  fi
+  if [ "$ACTIVE_SYSTEM" = "1" ]; then
+    systemctl status --no-pager panic-monitor.service >&2 || :
+    journalctl -u panic-monitor.service -n 30 --no-pager >&2 || :
+  fi
+}
+
+restore_previous_binary() {
+  [ "$UPGRADE" = "1" ] || return 1
+  ROLLBACK_STAGED="$(mktemp "${BINDIR}/.panic-monitor.rollback.XXXXXX")" \
+    || return 1
+  install -m755 "${TMP}/panic-monitor.old" "$ROLLBACK_STAGED" \
+    || return 1
+  mv -f "$ROLLBACK_STAGED" "$DEST" || return 1
+  ROLLBACK_STAGED=""
+  restart_active_services || return 1
+  return 0
+}
+
+if ! restart_active_services; then
+  info "Candidate restart/readiness failed; collecting service diagnostics."
+  show_service_diagnostics
+  if restore_previous_binary; then
+    err "upgrade failed; the previous binary was restored and its service is healthy."
+  fi
+  err "upgrade failed and automatic recovery could not be verified; inspect the diagnostics above."
+fi
 
 info ""
 if [ "$UPGRADE" = "1" ]; then
-  info "Updated panic-monitor -> ${BINDIR}/panic-monitor"
+  info "Updated panic-monitor -> ${DEST}"
 else
-  info "Installed panic-monitor -> ${BINDIR}/panic-monitor"
+  info "Installed panic-monitor -> ${DEST}"
 fi
 
-# --- restart an already-running service so the new binary takes effect ------
-# The systemd unit's ExecStart points at the binary path, which is unchanged,
-# so a plain restart picks up the new version. Best-effort and quiet: only acts
-# when the unit is actually enabled, never fails the install.
-restart_service() {
-  command -v systemctl >/dev/null 2>&1 || return 0
-  # User unit (the default install mode) — only if it's actually running.
-  if systemctl --user is-active panic-monitor.service >/dev/null 2>&1; then
-    info "Restarting user service to apply the update..."
-    systemctl --user restart panic-monitor.service \
-      || info "  (restart failed — run: systemctl --user restart panic-monitor)"
-  fi
-  # System unit (only when we can manage it).
-  if [ "$(id -u)" = "0" ] && systemctl is-active panic-monitor.service >/dev/null 2>&1; then
-    info "Restarting system service to apply the update..."
-    systemctl restart panic-monitor.service \
-      || info "  (restart failed — run: sudo systemctl restart panic-monitor)"
-  fi
-}
-[ "$UPGRADE" = "1" ] && restart_service
-
 # --- PATH hint -------------------------------------------------------------
+ON_PATH=1
 case ":${PATH}:" in
   *":${BINDIR}:"*) ;;
   *)
+    ON_PATH=0
     info "Note: ${BINDIR} is not on your PATH. Add it with:"
     info "  export PATH=\"${BINDIR}:\$PATH\""
     ;;
@@ -123,11 +210,19 @@ esac
 info ""
 if [ "$UPGRADE" = "1" ]; then
   info "Upgrade complete. State (identity, trust log, history) is preserved in your"
-  info "config/data dirs and was not touched. If the service was running it has been"
-  info "restarted; otherwise apply the new binary with:"
-  info "  systemctl --user restart panic-monitor   # (or: sudo systemctl restart panic-monitor)"
+  info "config/data dirs and deployment backend were not touched."
+  if [ "$ACTIVE_USER" = "1" ] || [ "$ACTIVE_SYSTEM" = "1" ]; then
+    info "The previously active service was restarted and passed its healthcheck."
+  else
+    info "The service was inactive and remains inactive."
+  fi
 else
   info "Next steps:"
-  info "  panic-monitor --init              # create your cryptographic identity"
-  info "  panic-monitor --install-service   # run it as a background service"
+  if [ "$ON_PATH" = "1" ]; then
+    info "  panic-monitor --init              # create your cryptographic identity"
+    info "  panic-monitor --install-service   # run it as a background service"
+  else
+    info "  \"${DEST}\" --init"
+    info "  \"${DEST}\" --install-service"
+  fi
 fi
