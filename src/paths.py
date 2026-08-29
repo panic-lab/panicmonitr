@@ -81,7 +81,8 @@ PEERS_CACHE_NAME = "peers.json"
 HISTORY_DB_NAME = "history.db"
 LOGSTORE_DB_NAME = "logstore.db"
 CONTROL_SOCKET_NAME = "control.sock"
-# machine-id password backend: SecretBox ciphertext + its argon2 salt
+# machine-id password backend: a self-describing encrypted envelope.  The salt
+# name remains for read-only compatibility with pre-v0.1.4 credentials.
 PASSWORD_ENC_NAME = "password.enc"
 PASSWORD_SALT_NAME = "password.salt"
 

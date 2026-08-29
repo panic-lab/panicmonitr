@@ -143,16 +143,16 @@ at boot. It **auto-selects** the backend -- you don't normally pass anything:
 | Backend | When auto-chosen | How it protects the password |
 |---|---|---|
 | `systemd-creds` | systemd >= 250 (system) / >= 256 (user) | host-bound, encrypted via systemd's credential key |
-| `machine-id` | anything older, or headless | encrypted at rest, key derived from `/etc/machine-id` (argon2id) -- works on any distro with no D-Bus/keyring |
+| `machine-id` | anything older, or headless | encrypted at rest, key derived from `/etc/machine-id` (argon2id) -- no D-Bus required |
 
 So on current LTS distros (Ubuntu 22.04/24.04, Debian 12 -- all < systemd 256 in
 user mode) and on headless servers, install **just works** via the portable
 `machine-id` backend. The `machine-id` ciphertext is bound to the host: copying
 it to another machine yields nothing. It is encryption *at rest*, not protection
-against a process already running as your user on the same box -- for that, use a
-systemd >= 256 host with `systemd-creds`.
+against a process already running as your user or against root on the same box --
+for that, use `systemd-creds` where the service manager supports it.
 
-Force a specific backend with `--password-from {systemd-creds,machine-id,keyring,env,stdin,pinentry}`.
+Force a specific backend with `--password-from {systemd-creds,machine-id,env,stdin,pinentry}`.
 
 ---
 
@@ -390,8 +390,7 @@ User mode (default):
     peers.json       materialized peer cache
     log.jsonl        append-only signed trust log
     password.cred    encrypted password -- systemd-creds backend (0600)
-    password.enc     encrypted password -- machine-id backend (0600)
-    password.salt    argon2 salt for the machine-id backend (0600)
+    password.enc     versioned machine-id credential envelope (0600)
 
 ~/.local/share/panic-monitor/
     history.db       probe latency + status timeseries
@@ -401,7 +400,7 @@ $XDG_RUNTIME_DIR/panic-monitor/
     control.sock     daemon <-> CLI IPC (0600, owner-only)
 ```
 
-Only one of `password.cred` / `password.enc`+`password.salt` exists, depending
+Only one of `password.cred` / `password.enc` exists, depending
 on the chosen password backend.
 
 Root mode: `/etc/panic-monitor`, `/var/lib/panic-monitor`, `/run/panic-monitor`.
@@ -480,7 +479,7 @@ panic-monitor --help
 | `--no-docker` | Skip container stats |
 | `--push-to NID` | Reverse heartbeat for NAT (repeatable) |
 | `--webhook-url URL` | POST alerts to this URL |
-| `--password-from BACKEND` | systemd-creds, machine-id, keyring, stdin, env, pinentry (auto-selected if unset) |
+| `--password-from BACKEND` | systemd-creds, machine-id, stdin, env, pinentry (auto-selected if unset) |
 
 ### Non-systemd / Docker
 

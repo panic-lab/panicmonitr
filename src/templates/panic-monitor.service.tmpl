@@ -13,8 +13,7 @@ StartLimitBurst=5
 Type=simple
 {credential_directive}{password_env_directive}
 
-# Brief pause before exec so the network stack and any keyring daemon (e.g.
-# gnome-keyring-daemon, kwallet) have time to come up. On older systemd
+# Brief pause before exec so the network stack has time to come up. On older systemd
 # user-sessions network-online.target may be satisfied before sockets are
 # routable. 2 s is negligible in practice but prevents a failed first relay
 # dial from marking the service stale immediately after install.

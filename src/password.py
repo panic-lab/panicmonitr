@@ -1,28 +1,19 @@
-"""Pluggable password providers for the daemon and CLI.
+"""Password providers for direct and service-managed daemon execution.
 
-Backends:
-  - ``systemd-creds``: read from ``$CREDENTIALS_DIRECTORY/panic-monitor-password``
-  - ``machine-id``:    decrypt ``password.enc`` with a key derived from
-                       ``/etc/machine-id`` — works on any distro, headless, with
-                       no systemd-creds and no D-Bus (the portable fallback)
-  - ``keyring``:       OS keyring via the ``keyring`` package (opt-in)
-  - ``stdin``:         read a single line from stdin (docker / piped invocation)
-  - ``env``:           ``PANIC_MONITOR_PASSWORD`` env var (back-compat; warns)
-  - ``pinentry``:      interactive on a TTY (getpass)
-
-Selection priority:
-  1. Explicit ``--password-from``
-  2. ``$PANIC_MONITOR_PASSWORD_FROM`` env var
-  3. ``systemd-creds`` if ``$CREDENTIALS_DIRECTORY`` is set
-  4. ``machine-id`` if an encrypted ``password.enc`` exists in the config dir
-  5. ``env`` if ``$PANIC_MONITOR_PASSWORD`` is set
-  6. ``pinentry`` if stdin is a TTY
-  7. ``stdin`` otherwise
+Service installations use either ``systemd-creds`` or the unattended,
+host-bound ``machine-id`` backend. ``env``, ``stdin``, and ``pinentry`` remain
+available for direct daemon/container execution.
 """
 from __future__ import annotations
 
+import base64
+import binascii
 import getpass
+import hashlib
+import hmac
+import json
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Protocol
@@ -34,75 +25,202 @@ from argon2.low_level import Type, hash_secret_raw
 from loguru import logger
 
 from src import paths
+from src.fileutil import atomic_write_text, ensure_private_dir
 
 PASSWORD_ENV = "PANIC_MONITOR_PASSWORD"
 PASSWORD_FROM_ENV = "PANIC_MONITOR_PASSWORD_FROM"
 CRED_NAME = "panic-monitor-password"
 
-# machine-id backend: argon2id(machine-id, salt) -> 32-byte SecretBox key.
-# machine-id is high-entropy (128-bit), so the argon2 cost is for consistency
-# with identity sealing rather than low-entropy stretching; keep memory modest
-# so the daemon's startup KDF stays well under the unit's MemoryMax.
+_FORMAT_VERSION = 2
+_KDF_NAME = "argon2id"
 _KDF_TIME_COST = 3
-_KDF_MEMORY_COST = 32768  # 32 MiB
+_KDF_MEMORY_COST = 32768
 _KDF_PARALLELISM = 4
 _KEY_LEN = 32
 _SALT_LEN = 16
+_MACHINE_ID_RE = re.compile(r"^[0-9a-fA-F]{32}$")
 
 
 def _machine_id() -> bytes:
-    """Host-stable secret that binds the encrypted password to this machine."""
-    for path in ("/etc/machine-id", "/var/lib/dbus/machine-id"):
+    """Return the validated host ID used to bind a portable credential."""
+    found_invalid: tuple[Path, str] | None = None
+    for path in (Path("/etc/machine-id"), Path("/var/lib/dbus/machine-id")):
         try:
-            value = Path(path).read_text().strip()
+            value = path.read_text(encoding="utf-8").strip()
         except OSError:
             continue
-        if value:
-            return value.encode()
+        if not value:
+            continue
+        if not _MACHINE_ID_RE.fullmatch(value):
+            found_invalid = (path, value)
+            continue
+        return value.lower().encode("ascii")
+    if found_invalid is not None:
+        source, value = found_invalid
+        raise RuntimeError(
+            f"machine-id is malformed at {source}: expected 32 hexadecimal "
+            f"characters, found {len(value)}"
+        )
     raise RuntimeError(
-        "no machine-id found (/etc/machine-id missing) — the machine-id backend "
-        "can't run here; use --password-from systemd-creds|keyring|env"
+        "machine-id is missing: neither /etc/machine-id nor "
+        "/var/lib/dbus/machine-id contains a usable ID; use "
+        "--password-from systemd-creds"
     )
 
 
-def _derive_key(salt: bytes) -> bytes:
+def _derive_key(
+    salt: bytes,
+    *,
+    machine_id: bytes | None = None,
+    time_cost: int = _KDF_TIME_COST,
+    memory_cost: int = _KDF_MEMORY_COST,
+    parallelism: int = _KDF_PARALLELISM,
+) -> bytes:
     return hash_secret_raw(
-        secret=_machine_id(),
+        secret=machine_id if machine_id is not None else _machine_id(),
         salt=salt,
-        time_cost=_KDF_TIME_COST,
-        memory_cost=_KDF_MEMORY_COST,
-        parallelism=_KDF_PARALLELISM,
+        time_cost=time_cost,
+        memory_cost=memory_cost,
+        parallelism=parallelism,
         hash_len=_KEY_LEN,
         type=Type.ID,
     )
 
 
+def _machine_id_digest(machine_id: bytes) -> str:
+    return hashlib.sha256(machine_id).hexdigest()
+
+
 def seal_password_to_disk(password: str, config_dir: Path) -> Path:
-    """Encrypt *password* at rest, bound to this host's machine-id.
+    """Atomically write a version-2 host-bound credential to ``password.enc``.
 
-    Writes ``password.enc`` (SecretBox ciphertext) and ``password.salt`` (the
-    argon2 salt) into *config_dir*, both mode 0600. Returns the ciphertext path.
-
-    Security note: this is encryption *at rest* + host binding — the ciphertext
-    is useless if copied to another machine. It does NOT protect the password
-    from a process already running as this user with read access to the config
-    dir and /etc/machine-id (which is world-readable). For stronger isolation on
-    systemd >= 256, prefer the systemd-creds backend.
+    The machine ID is host binding, not a secret: any process with same-user
+    access (and root) can derive this key. Use systemd credentials where its
+    service-manager consumer probe succeeds and stronger isolation is needed.
     """
+    machine_id = _machine_id()
     salt = nacl.utils.random(_SALT_LEN)
-    key = _derive_key(salt)
-    ciphertext = nacl.secret.SecretBox(key).encrypt(password.encode())
-    config_dir.mkdir(parents=True, exist_ok=True)
-    salt_path = config_dir / paths.PASSWORD_SALT_NAME
+    ciphertext = nacl.secret.SecretBox(
+        _derive_key(salt, machine_id=machine_id)
+    ).encrypt(password.encode("utf-8"))
+    envelope = {
+        "version": _FORMAT_VERSION,
+        "kdf": {
+            "name": _KDF_NAME,
+            "time_cost": _KDF_TIME_COST,
+            "memory_cost": _KDF_MEMORY_COST,
+            "parallelism": _KDF_PARALLELISM,
+            "salt": base64.b64encode(salt).decode("ascii"),
+        },
+        "machine_id_sha256": _machine_id_digest(machine_id),
+        "ciphertext": base64.b64encode(bytes(ciphertext)).decode("ascii"),
+    }
+    ensure_private_dir(config_dir)
     enc_path = config_dir / paths.PASSWORD_ENC_NAME
-    salt_path.write_bytes(salt)
-    enc_path.write_bytes(ciphertext)
-    for p in (salt_path, enc_path):
-        try:
-            os.chmod(p, 0o600)
-        except OSError:
-            pass
+    atomic_write_text(enc_path, json.dumps(envelope, indent=2) + "\n")
+
+    # A successful v2 replace is the migration commit point. The legacy salt
+    # is no longer needed, so remove it only afterwards.
+    legacy_salt = config_dir / paths.PASSWORD_SALT_NAME
+    try:
+        legacy_salt.unlink()
+    except FileNotFoundError:
+        pass
     return enc_path
+
+
+def _decode_v2(raw: bytes, source: Path) -> str:
+    try:
+        envelope = json.loads(raw)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise RuntimeError(
+            f"machine-id credential is malformed at {source}: invalid JSON"
+        ) from exc
+    if not isinstance(envelope, dict):
+        raise RuntimeError(
+            f"machine-id credential is malformed at {source}: expected an object"
+        )
+    if envelope.get("version") != _FORMAT_VERSION:
+        raise RuntimeError(
+            f"machine-id credential at {source} has unsupported version "
+            f"{envelope.get('version')!r} (expected {_FORMAT_VERSION})"
+        )
+    try:
+        kdf = envelope["kdf"]
+        if not isinstance(kdf, dict) or kdf["name"] != _KDF_NAME:
+            raise ValueError("unsupported KDF")
+        time_cost = int(kdf["time_cost"])
+        memory_cost = int(kdf["memory_cost"])
+        parallelism = int(kdf["parallelism"])
+        salt = base64.b64decode(kdf["salt"], validate=True)
+        ciphertext = base64.b64decode(envelope["ciphertext"], validate=True)
+        recorded_digest = envelope["machine_id_sha256"]
+        if (
+            time_cost <= 0
+            or time_cost > 32
+            or memory_cost < 8
+            or memory_cost > 1024 * 1024
+            or parallelism <= 0
+            or parallelism > 64
+            or len(salt) != _SALT_LEN
+            or len(ciphertext) <= nacl.secret.SecretBox.NONCE_SIZE
+            or not isinstance(recorded_digest, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", recorded_digest)
+        ):
+            raise ValueError("invalid field value")
+    except (KeyError, TypeError, ValueError, binascii.Error) as exc:
+        raise RuntimeError(
+            f"machine-id credential is malformed at {source}: invalid or "
+            "missing KDF/ciphertext metadata"
+        ) from exc
+
+    machine_id = _machine_id()
+    if not hmac.compare_digest(recorded_digest, _machine_id_digest(machine_id)):
+        raise RuntimeError(
+            "machine-id has changed since this password was sealed; restore the "
+            "original machine ID or rotate the service credential with the "
+            "identity password"
+        )
+    key = _derive_key(
+        salt,
+        machine_id=machine_id,
+        time_cost=time_cost,
+        memory_cost=memory_cost,
+        parallelism=parallelism,
+    )
+    try:
+        plaintext = nacl.secret.SecretBox(key).decrypt(ciphertext)
+        return plaintext.decode("utf-8")
+    except (nacl.exceptions.CryptoError, UnicodeDecodeError) as exc:
+        raise RuntimeError(
+            "machine-id credential decryption failed: password.enc is corrupted "
+            "or was sealed for different host material"
+        ) from exc
+
+
+def _decode_legacy(raw: bytes, salt_path: Path, source: Path) -> str:
+    if not salt_path.exists():
+        raise RuntimeError(
+            f"legacy machine-id credential is incomplete: {salt_path} is missing"
+        )
+    try:
+        salt = salt_path.read_bytes()
+    except OSError as exc:
+        raise RuntimeError(
+            f"cannot read legacy machine-id salt at {salt_path}: {exc}"
+        ) from exc
+    if len(salt) != _SALT_LEN:
+        raise RuntimeError(
+            f"legacy machine-id credential is malformed: {salt_path} must be "
+            f"{_SALT_LEN} bytes (found {len(salt)})"
+        )
+    try:
+        return nacl.secret.SecretBox(_derive_key(salt)).decrypt(raw).decode("utf-8")
+    except (nacl.exceptions.CryptoError, UnicodeDecodeError) as exc:
+        raise RuntimeError(
+            f"legacy machine-id credential decryption failed at {source}: the "
+            "machine ID may have changed or the credential is corrupted"
+        ) from exc
 
 
 class PasswordProvider(Protocol):
@@ -118,102 +236,64 @@ class StdinProvider:
 
 
 class EnvVarProvider:
-    """Reads ``PANIC_MONITOR_PASSWORD``. Kept for back-compat — warns at use."""
-
     def get(self) -> str:
         val = os.environ.get(PASSWORD_ENV)
         if not val:
             raise RuntimeError(f"{PASSWORD_ENV} is not set")
         logger.warning(
-            "Using plaintext env-var password. Run "
-            "'panic-monitor --install-service --rotate-password' to switch to "
-            "systemd-creds."
+            "Using a plaintext environment password; prefer a service credential "
+            "for unattended installations."
         )
         return val
 
 
-class KeyringProvider:
-    """Reads from the OS keyring under (service='panic-monitor', user=<euid>)."""
-
-    SERVICE = "panic-monitor"
-
-    def get(self) -> str:
-        try:
-            import keyring  # type: ignore
-        except ImportError as exc:
-            raise RuntimeError("keyring package not installed") from exc
-        user = str(os.geteuid())
-        pw = keyring.get_password(self.SERVICE, user)
-        if not pw:
-            raise RuntimeError(
-                f"no keyring entry for service={self.SERVICE} user={user}"
-            )
-        return pw
-
-
 class SystemdCredsProvider:
-    """Reads ``$CREDENTIALS_DIRECTORY/panic-monitor-password``.
-
-    systemd-creds decrypts the credential and exposes the plaintext in a
-    private tmpfs at this path before invoking ExecStart. The file is
-    automatically unlinked when the unit stops.
-    """
-
     def get(self) -> str:
         cred_dir = os.environ.get("CREDENTIALS_DIRECTORY")
         if not cred_dir:
             raise RuntimeError(
-                "$CREDENTIALS_DIRECTORY not set — unit needs "
+                "$CREDENTIALS_DIRECTORY is not set; the unit needs "
                 "LoadCredentialEncrypted=panic-monitor-password:..."
             )
         path = Path(cred_dir) / CRED_NAME
-        if not path.exists():
-            raise RuntimeError(f"credential file missing at {path}")
-        return path.read_text().rstrip("\n")
+        if not path.is_file():
+            raise RuntimeError(f"credential file is missing at {path}")
+        return path.read_text(encoding="utf-8").rstrip("\n")
 
 
 class MachineIdProvider:
-    """Decrypts ``password.enc`` with a key derived from ``/etc/machine-id``.
-
-    The portable fallback: works on any Linux host with no systemd-creds and no
-    D-Bus/keyring, so it covers older systemd (< 256 in user mode) and headless
-    servers. See :func:`seal_password_to_disk` for the security model.
-    """
-
     def get(self) -> str:
-        cfg = paths.config_dir()
-        enc_path = cfg / paths.PASSWORD_ENC_NAME
-        salt_path = cfg / paths.PASSWORD_SALT_NAME
-        if not enc_path.exists() or not salt_path.exists():
+        config_dir = paths.config_dir()
+        enc_path = config_dir / paths.PASSWORD_ENC_NAME
+        if not enc_path.exists():
             raise RuntimeError(
-                f"encrypted password not found at {enc_path} — run "
+                f"machine-id credential is missing at {enc_path}; run "
                 "'panic-monitor --install-service --password-from machine-id'"
             )
-        key = _derive_key(salt_path.read_bytes())
         try:
-            return nacl.secret.SecretBox(key).decrypt(enc_path.read_bytes()).decode()
-        except nacl.exceptions.CryptoError as exc:
+            raw = enc_path.read_bytes()
+        except OSError as exc:
             raise RuntimeError(
-                "failed to decrypt password — has /etc/machine-id changed? "
-                "Re-run 'panic-monitor --install-service --password-from machine-id "
-                "--rotate-password'"
+                f"cannot read machine-id credential at {enc_path}: {exc}"
             ) from exc
+        # Version 2 is JSON. Legacy SecretBox ciphertext is binary and is read
+        # with the adjacent password.salt until the next successful rotation.
+        if raw.lstrip().startswith((b"{", b"[")):
+            return _decode_v2(raw, enc_path)
+        return _decode_legacy(raw, config_dir / paths.PASSWORD_SALT_NAME, enc_path)
 
 
 class PinentryProvider:
-    """Interactive prompt on a TTY via getpass."""
-
     def get(self) -> str:
         try:
             return getpass.getpass("Password: ")
-        except (EOFError, KeyboardInterrupt):
-            raise RuntimeError("password prompt aborted")
+        except (EOFError, KeyboardInterrupt) as exc:
+            raise RuntimeError("password prompt aborted") from exc
 
 
 _BACKENDS = {
     "systemd-creds": SystemdCredsProvider,
     "machine-id": MachineIdProvider,
-    "keyring": KeyringProvider,
     "stdin": StdinProvider,
     "env": EnvVarProvider,
     "pinentry": PinentryProvider,
@@ -221,7 +301,6 @@ _BACKENDS = {
 
 
 def select_backend(explicit: str | None = None) -> str:
-    """Resolve the backend name using the priority documented above."""
     if explicit:
         if explicit not in _BACKENDS:
             raise ValueError(f"unknown password backend: {explicit}")
@@ -232,10 +311,10 @@ def select_backend(explicit: str | None = None) -> str:
             raise ValueError(f"unknown password backend in {PASSWORD_FROM_ENV}: {env}")
         return env
     if os.environ.get("CREDENTIALS_DIRECTORY"):
-        cred = Path(os.environ["CREDENTIALS_DIRECTORY"]) / CRED_NAME
-        if cred.exists():
+        credential = Path(os.environ["CREDENTIALS_DIRECTORY"]) / CRED_NAME
+        if credential.is_file():
             return "systemd-creds"
-    if (paths.config_dir() / paths.PASSWORD_ENC_NAME).exists():
+    if (paths.config_dir() / paths.PASSWORD_ENC_NAME).is_file():
         return "machine-id"
     if os.environ.get(PASSWORD_ENV):
         return "env"
@@ -245,8 +324,6 @@ def select_backend(explicit: str | None = None) -> str:
 
 
 def get_password(explicit_backend: str | None = None) -> str:
-    """Return the password using the resolved backend."""
     name = select_backend(explicit_backend)
-    cls = _BACKENDS[name]
     logger.debug("[password] backend={}", name)
-    return cls().get()
+    return _BACKENDS[name]().get()

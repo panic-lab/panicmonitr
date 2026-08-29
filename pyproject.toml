@@ -24,7 +24,6 @@ dependencies = [
     "flask-sock>=0.7",
     "simple-websocket>=1.0",
     "plotly>=5.20",
-    "keyring>=25.0",
 ]
 
 [project.optional-dependencies]
@@ -46,4 +45,3 @@ include = ["src*"]
 [build-system]
 requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
-

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import os
+import os  # compatibility: tests/callers patch identity.os.replace
 import re
 import secrets
 from pathlib import Path
@@ -15,6 +15,8 @@ from loguru import logger
 from pydantic import BaseModel
 
 from src import paths
+from src.fileutil import atomic_write_bytes as _atomic_write_bytes
+from src.fileutil import atomic_write_text as _atomic_write_text
 
 SECRET_KEY_LENGTH = 32
 ARGON2_TIME_COST = 3
@@ -83,29 +85,6 @@ def _derive_node_id(seed: bytes) -> str:
         .verify_key.encode(encoder=nacl.encoding.HexEncoder)
         .decode()
     )
-
-
-def _atomic_write_bytes(path: Path, data: bytes, mode: int = 0o600) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    fd = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, mode)
-    try:
-        with os.fdopen(fd, "wb") as f:
-            os.fchmod(f.fileno(), mode)
-            f.write(data)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, path)
-    except Exception:
-        try:
-            tmp.unlink()
-        except FileNotFoundError:
-            pass
-        raise
-
-
-def _atomic_write_text(path: Path, data: str, mode: int = 0o600) -> None:
-    _atomic_write_bytes(path, data.encode("utf-8"), mode=mode)
 
 
 def _seal(seed: bytes, password: str, key_path: Path, meta_path: Path) -> IdentityMeta:
@@ -233,4 +212,3 @@ def reset_password(
     meta = _seal(seed, new_password, key_path, meta_path)
     logger.info("Identity re-sealed under new password")
     return meta
-

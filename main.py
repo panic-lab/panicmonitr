@@ -198,7 +198,7 @@ def parse_args() -> argparse.Namespace:
 
     g_svcopt = parser.add_argument_group("service install options (for --install-service)")
     g_svcopt.add_argument("--password-from", type=str, default=None,
-                          choices=["systemd-creds", "machine-id", "keyring", "stdin", "env", "pinentry"],
+                          choices=["systemd-creds", "machine-id", "stdin", "env", "pinentry"],
                           help="Password backend. install-service auto-selects systemd-creds (systemd >=250/256) "
                                "or machine-id (portable, headless) when unset; at runtime defaults to env for back-compat")
     g_svcopt.add_argument("--user", action="store_true", help="Install as a user unit (default when not running as root)")
@@ -463,7 +463,6 @@ def _run_selftest() -> None:
         "pydantic",
         "loguru",
         "docker",
-        "keyring",
         "textual",
     ]
     for name in modules:

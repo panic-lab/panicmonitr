@@ -11,7 +11,6 @@
 # Targets PyInstaller 6.x.
 
 from PyInstaller.utils.hooks import (
-    collect_all,
     collect_data_files,
     collect_dynamic_libs,
     collect_submodules,
@@ -40,14 +39,6 @@ for _pkg in (
     "_cffi_backend",
 ):
     binaries += collect_dynamic_libs(_pkg)
-
-# keyring discovers its password backends through entry points at runtime; a
-# bare `import keyring` would otherwise succeed while --password-from keyring
-# fails to find any backend.
-_kr_datas, _kr_bins, _kr_hidden = collect_all("keyring")
-datas += _kr_datas
-binaries += _kr_bins
-hiddenimports += _kr_hidden
 
 # APScheduler resolves executors / triggers / jobstores via plugin lookup.
 hiddenimports += collect_submodules("apscheduler")

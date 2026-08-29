@@ -787,7 +787,7 @@ footer.foot {
   let ownNodeId = null;
   let nodes = [];
   // Startup grace: suppress "STALE" for the first 15 s after page load.
-  // On fresh installs the engine may still be initialising (keyring lookup,
+  // On fresh installs the engine may still be initialising (credential lookup,
   // iroh node startup) while Flask already answers. Without the grace window
   // the user sees a flash of red "STALE" before the first successful poll.
   const STARTUP_GRACE_MS = 15000;
