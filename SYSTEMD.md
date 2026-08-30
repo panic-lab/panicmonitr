@@ -16,7 +16,9 @@ sudo panic-monitor --install-service     # root-owned system service
 
 Root `--user` and non-root `--system` requests fail before files are staged.
 The deployment context fixes the config, data, runtime, unit, executable, and
-systemctl scope for the whole operation.
+systemctl scope for the whole operation. Run later rotation, reset, health, and
+uninstall commands as that same owner; system deployments therefore use
+`sudo ... --system`.
 
 `deployment.json` is stored beside the identity in the config directory:
 
@@ -28,9 +30,27 @@ systemctl scope for the whole operation.
 }
 ```
 
-An upgrade from an older generated unit bootstraps this manifest from its
-`--password-from` argument. `--install-service --force` preserves the recorded
-backend unless `--password-from` explicitly requests a switch.
+An upgrade or password reset from an older generated unit bootstraps this
+manifest from its `--password-from` argument. Old systemd-credential units that
+reference `password.cred` are transactionally migrated to the correctly named
+`panic-monitor-password` source. `--install-service --force` preserves the
+recorded backend unless `--password-from` explicitly requests a switch.
+
+The config directory is forced to mode `0700`; credentials, identity files, and
+the manifest are written atomically with mode `0600`. The generated unit is
+mode `0644` in the selected manager's unit directory.
+
+### Upgrading from earlier releases
+
+- The first forced install, rotation, backend switch, or deployed password
+  reset creates `deployment.json` from the backend recorded in the old unit.
+- Legacy machine-ID `password.enc` plus `password.salt` remains readable. The
+  next successful rotation or password reset writes the single-file version-2
+  envelope and removes the old salt.
+- A legacy systemd credential stored as `password.cred` is moved to
+  `panic-monitor-password` only as part of a successful unit transaction.
+- Re-running `install.sh` changes only the binary; it does not bootstrap the
+  manifest, re-render the unit, or change the backend.
 
 ## Credential selection
 
@@ -50,6 +70,19 @@ If both steps succeed, installation uses `systemd-creds`. Encryption errors,
 manager-bus failures, and `243/CREDENTIALS` fall back to machine-ID with the
 concrete reason printed. An explicit `--password-from systemd-creds` request
 fails closed before deployment files change.
+
+The tested no-TPM integration matrix currently produces these outcomes:
+
+| Distribution | systemd | User manager | System manager |
+|---|---:|---|---|
+| Ubuntu 22.04 | 249 | `machine-id` | `machine-id` |
+| Ubuntu 24.04 | 255 | `machine-id` | `systemd-creds` |
+| Debian 13 | 257 | `machine-id` | `systemd-creds` |
+| Fedora 43 | 258 | `systemd-creds` | `systemd-creds` |
+
+This table is verification coverage, not selection logic. TPM availability,
+credential broker policy, and manager scope can change the result on another
+host, so the live consumer probe is authoritative.
 
 The machine-ID backend stores one atomic version-2 `password.enc` envelope with
 the KDF parameters, salt, host-ID digest, and ciphertext. Legacy
@@ -84,7 +117,18 @@ credential together. It can never commit one without the other. The old
 `--install-service --rotate-password` spelling remains as a deprecated alias
 for the same credential-rotation transaction.
 
-Common operations:
+Command semantics:
+
+| Command | Installed backend | Result |
+|---|---|---|
+| `--install-service` | none | Probe, install, health-check, then enable |
+| `--install-service --force` | preserved | Re-render and restart transactionally |
+| `--install-service --force --password-from BACKEND` | explicit | Re-render and switch transactionally |
+| `--rotate-credential` | preserved | Re-encrypt and verify without changing backend |
+| `--rotate-credential --password-from BACKEND` | explicit | Switch backend and delete the old credential only after commit |
+| `--reset-password` | preserved | Re-seal identity plus credential and commit them together |
+
+Common user-service operations:
 
 ```sh
 panic-monitor --rotate-credential
@@ -93,6 +137,27 @@ panic-monitor --reset-password
 panic-monitor --install-service --force
 panic-monitor --healthcheck
 ```
+
+For a system service, run the corresponding commands with `sudo` and
+`--system`, for example:
+
+```sh
+sudo panic-monitor --rotate-credential --system
+sudo panic-monitor --reset-password --system
+sudo panic-monitor --healthcheck
+```
+
+Without an installed service, `--reset-password` uses the direct identity-only
+path. `--rotate-credential` instead reports that there is no deployment to
+rotate.
+
+## Cold startup
+
+The unit has no fixed pre-start sleep. Iroh node creation retries at the
+application layer up to three times with bounded 1- and 2-second delays, which
+covers transient cold-network initialization without hiding permanent
+configuration failures. Failure after the final attempt is fatal to that daemon
+process and leaves the unit's bounded restart policy in control.
 
 ## Diagnostics and recovery
 
@@ -109,6 +174,18 @@ and the last 40 journal entries. The installer translates common setup codes:
 The unit has `RestartPreventExitStatus=78 243`. Control-socket bind failure is
 fatal, preventing a process from appearing active without its management and
 readiness endpoint.
+
+## Binary upgrades
+
+`install.sh` requires a matching entry in the release `checksums.txt`, verifies
+and smoke-tests the candidate before replacement, and stages it on the
+destination filesystem for an atomic rename. It never re-renders the unit or
+changes `deployment.json`.
+
+If the service was active, the installer restarts it and waits up to 30 seconds
+for `--healthcheck`. Failure restores the retained old binary, restarts it, and
+verifies recovery before returning an error. A service that was inactive before
+the upgrade remains inactive.
 
 ## Sandbox directives
 
@@ -129,6 +206,7 @@ escaping, and literal-percent handling, including paths containing spaces or
 
 ```sh
 panic-monitor --uninstall-service
+sudo panic-monitor --uninstall-service --system
 ```
 
 Uninstall reports stop/disable/reload failures and removes only the unit and

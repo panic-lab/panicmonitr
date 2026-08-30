@@ -115,7 +115,11 @@ def parse_args() -> argparse.Namespace:
     g_identity = parser.add_argument_group("identity commands")
     g_identity.add_argument("--init", action="store_true", help="Initialize identity (generate or seal secret.key and write genesis log entry)")
     g_identity.add_argument("--show-identity", action="store_true", help="Print this device's NodeID (no password required)")
-    g_identity.add_argument("--reset-password", action="store_true", help="Re-seal the existing identity under a new password")
+    g_identity.add_argument(
+        "--reset-password",
+        action="store_true",
+        help="Re-seal identity and any deployed service credential transactionally",
+    )
 
     g_peers = parser.add_argument_group("peer & permission commands")
     g_peers.add_argument("--add-peer", type=str, metavar="NODE_ID", help="Trust a peer by NodeID (use --alias/--permissions/--tags to configure)")
@@ -149,10 +153,22 @@ def parse_args() -> argparse.Namespace:
     g_run.add_argument("--tui", action="store_true", help="Launch interactive TUI")
 
     g_svc = parser.add_argument_group("service commands")
-    g_svc.add_argument("--install-service", action="store_true", help="Render and install the systemd unit (user mode by default, system mode if run as root)")
-    g_svc.add_argument("--uninstall-service", action="store_true", help="Disable and remove the systemd unit")
+    g_svc.add_argument(
+        "--install-service",
+        action="store_true",
+        help="Transactionally validate, install, and health-check the systemd unit",
+    )
+    g_svc.add_argument(
+        "--uninstall-service",
+        action="store_true",
+        help="Remove the unit and manifest while preserving state and credentials",
+    )
     g_svc.add_argument("--migrate", action="store_true", help="Copy state files from legacy locations (CWD, /etc, /var/lib) into XDG paths")
-    g_svc.add_argument("--rotate-credential", action="store_true", help="Re-encrypt the stored credential under the current backend (does not touch the seed)")
+    g_svc.add_argument(
+        "--rotate-credential",
+        action="store_true",
+        help="Re-encrypt with the installed backend, or switch via --password-from",
+    )
     g_svc.add_argument("--healthcheck", action="store_true", help="Exit successfully only when the daemon control socket answers")
     # Hidden: import + exercise native deps and exit 0. Used by CI to verify a
     # frozen onefile binary actually bundled its compiled extensions.
@@ -198,14 +214,26 @@ def parse_args() -> argparse.Namespace:
     g_paths.add_argument("--history-db", type=Path, default=paths.default_history_path(), help="Path to SQLite latency history store")
     g_paths.add_argument("--logstore-db", type=Path, default=paths.default_logstore_path(), help="Path to the server-side logstore SQLite DB (default: <data_dir>/logstore.db)")
 
-    g_svcopt = parser.add_argument_group("service install options (for --install-service)")
+    g_svcopt = parser.add_argument_group("credential and service options")
     g_svcopt.add_argument("--password-from", type=str, default=None,
                           choices=["systemd-creds", "machine-id", "stdin", "env", "pinentry"],
-                          help="Password backend. install-service probes systemd-creds in the requested "
-                               "service-manager scope and falls back to machine-id when unset")
-    g_svcopt.add_argument("--user", action="store_true", help="Install as a user unit (default when not running as root)")
-    g_svcopt.add_argument("--system", action="store_true", help="Install as a system unit (default when running as root)")
-    g_svcopt.add_argument("--force", action="store_true", help="Overwrite an existing unit file")
+                          help="Password backend; services accept systemd-creds or machine-id, "
+                               "while direct runs also accept stdin, env, and pinentry")
+    g_svcopt.add_argument(
+        "--user",
+        action="store_true",
+        help="Target user-manager service state (default for non-root)",
+    )
+    g_svcopt.add_argument(
+        "--system",
+        action="store_true",
+        help="Target system-manager service state (default for root)",
+    )
+    g_svcopt.add_argument(
+        "--force",
+        action="store_true",
+        help="Transactionally re-render and restart an existing unit",
+    )
     g_svcopt.add_argument("--rotate-password", action="store_true", help="Deprecated alias for --rotate-credential")
 
     args = parser.parse_args()

@@ -52,10 +52,10 @@ curl -fsSL https://raw.githubusercontent.com/Pallav0099/panicmonitr/main/install
 ```
 
 That's the whole install. It figures out which build your machine needs,
-downloads it, requires and verifies the release SHA-256 checksum, and adds the `panic-monitor`
-command. Works on **Linux** -- both regular PCs/servers (`x86_64`) and ARM
-boards like the Raspberry Pi (`aarch64`), on any reasonably modern system
-(Debian 12+, Ubuntu 22.04+, Fedora 36+, or newer).
+downloads it, requires and verifies the release SHA-256 checksum, and adds the
+`panic-monitor` command. Works on **Linux** -- both regular PCs/servers
+(`x86_64`) and ARM boards like the Raspberry Pi (`aarch64`), on any reasonably
+modern system (Debian 12+, Ubuntu 22.04+, Fedora 36+, or newer).
 
 - **Want it available for every user on the machine?** Run it with `sudo`:
   ```sh
@@ -63,8 +63,10 @@ boards like the Raspberry Pi (`aarch64`), on any reasonably modern system
   ```
 - **Prefer to read a script before running it?** (Good instinct.) Download
   [`install.sh`](install.sh), open it in a text editor, then run `sh install.sh`.
-- **See `panic-monitor: command not found` afterwards?** It installed to
-  `~/.local/bin`, which isn't on your `PATH` yet. Fix it once:
+- **See `panic-monitor: command not found` afterwards?** The installer prints
+  exact absolute `--init` and `--install-service` commands whenever its bind
+  directory is outside `PATH`. Run those commands directly, or add
+  `~/.local/bin` once:
   ```sh
   echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc && source ~/.bashrc
   ```
@@ -96,6 +98,8 @@ upgrade; your unit and stored password backend are preserved too. If the service
 was active, the installer restarts it and waits for `--healthcheck`. A failed
 restart or readiness check atomically restores the previous binary, restarts it,
 verifies recovery, and exits non-zero. An inactive service remains inactive.
+Binary upgrades never re-render the unit or select a different credential
+backend.
 
 ---
 
@@ -130,7 +134,8 @@ authorize the change.
 
 ## Prerequisites
 
-- **Linux** with systemd (any recent version -- see password backends below)
+- **Linux** with systemd and `systemd-analyze` (see the capability-based
+  password policy below)
 - **Python 3.12+** -- only for the *from source* install; the prebuilt binary bundles its own
 - **Docker** (optional -- pass `--no-docker` to skip container stats)
 
@@ -144,13 +149,26 @@ at boot. It **auto-selects** the backend -- you don't normally pass anything:
 | `systemd-creds` | a throwaway credential can be encrypted and consumed by a transient unit in the requested manager scope | host-bound, encrypted via systemd's credential key |
 | `machine-id` | the real service-manager probe fails | encrypted at rest, key derived from `/etc/machine-id` (argon2id) -- no D-Bus required |
 
-The probe uses `systemd-creds encrypt --no-ask-password` with the requested
-user/system scope, then asks `systemd-run` in that same scope to load the
-credential, verifies that it is non-empty in `$CREDENTIALS_DIRECTORY`, and
-runs `/bin/true`. A missing binary, manager-bus error, or
-`243/CREDENTIALS` result triggers a warning with the concrete reason and an
-automatic machine-ID fallback. An explicit `--password-from systemd-creds`
-request fails before changing the unit, manifest, or credential.
+The probe first uses `systemd-creds encrypt --no-ask-password` with the
+requested user/system scope. Older system managers whose CLI lacks that option
+are retried non-interactively with password agents disabled; older user-manager
+probes remain fail-closed. It then asks `systemd-run` in the same scope to load
+the credential, verifies that it is non-empty in `$CREDENTIALS_DIRECTORY`, and
+runs `/bin/true`. A missing binary, manager-bus error, or `243/CREDENTIALS`
+result triggers a warning with the concrete reason and an automatic machine-ID
+fallback. An explicit `--password-from systemd-creds` request fails before
+changing the unit, manifest, or credential.
+
+The privileged integration suite currently asserts this matrix. These are
+observed outcomes, not version checks in the installer; the live probe always
+wins because host policy and manager setup can differ.
+
+| Distribution | systemd | User service | System service |
+|---|---:|---|---|
+| Ubuntu 22.04 | 249 | `machine-id` | `machine-id` |
+| Ubuntu 24.04 | 255 | `machine-id` | `systemd-creds` |
+| Debian 13 | 257 | `machine-id` | `systemd-creds` |
+| Fedora 43 | 258 | `systemd-creds` | `systemd-creds` |
 
 The machine-ID ciphertext is host-bound: copying it to another machine yields
 nothing. This is encryption at rest, not protection against another process
@@ -238,7 +256,10 @@ authenticated RCE into that node, so it is **strictly default-deny**:
   `shell_close` op in the **host's** trust log (`log.jsonl`).
 - Under system-mode systemd the spawned shell inherits the unit's sandbox
   (`ProtectSystem=strict`, `ProtectHome=yes`, `SystemCallFilter=@system-service`)
-  and runs as the daemon user; user-mode installs are unsandboxed.
+  and runs as the daemon user. User-mode services retain the compatible base
+  sandbox (`NoNewPrivileges`, `ProtectSystem=strict`, `PrivateTmp`, resource
+  limits, and explicit writable paths) while omitting directives that require a
+  system manager.
 
 ```fish
 # Let api-server open shells on this node (grant at add time)
@@ -348,8 +369,6 @@ Open any node to read its whole system -- live, straight off the peer:
   <img src="assets/monitr-containers.webp" alt="Docker diagnostics — per-container CPU/MEM/net/IO, health, ports and logs over iroh" width="48%">
 </p>
 
-See [docs/dashboard.md](docs/dashboard.md) for the full UI reference.
-
 ### Viewing plane (`:8080`)
 
 A tiny, dependency-free status page served by the stdlib HTTP server — the
@@ -409,7 +428,9 @@ $XDG_RUNTIME_DIR/panic-monitor/
 ```
 
 Only one of `panic-monitor-password` / `password.enc` exists, depending
-on the chosen password backend.
+on the chosen password backend. A legacy machine-ID deployment may also have
+`password.salt`; it remains readable and is removed only after a successful
+credential rotation or password reset migrates `password.enc` to version 2.
 
 Root mode: `/etc/panic-monitor`, `/var/lib/panic-monitor`, `/run/panic-monitor`.
 
@@ -418,6 +439,24 @@ Override via `PANIC_MONITOR_CONFIG_DIR` / `PANIC_MONITOR_DATA_DIR`.
 ---
 
 ## Service management
+
+Run every lifecycle command as the owner of the installed manager: use the
+normal login user for a user service and `sudo` for a system service. Root
+`--user` requests and non-root `--system` requests are rejected before any file
+is staged, preventing mixed manager/state ownership.
+
+| Operation | Behavior |
+|---|---|
+| `--install-service` | Probe/select a backend, validate the identity password and unit, start, wait up to 30 seconds for health, then enable |
+| `--install-service --force` | Transactionally re-render and restart while preserving the manifest backend unless `--password-from` explicitly switches it |
+| `--rotate-credential` | Re-encrypt with the installed backend and verify the restarted service |
+| `--rotate-credential --password-from BACKEND` | Explicitly switch backend in the same rollback-safe transaction |
+| `--reset-password` | Re-seal identity and service credential together, restart, and commit only after health succeeds; without a deployment, reset only the identity |
+| `--healthcheck` | Return success only when the daemon control socket answers |
+| `--uninstall-service` | Stop/disable and remove the unit plus `deployment.json`; preserve identity, application state, and credentials |
+
+`--install-service --rotate-password` remains a deprecated compatibility alias
+for `--rotate-credential`. New scripts should use the dedicated command.
 
 ```fish
 # Status
@@ -441,7 +480,11 @@ panic-monitor --healthcheck
 
 # System (root) mode -- runs at boot, full sandbox
 sudo panic-monitor --init
-sudo panic-monitor --install-service
+sudo panic-monitor --install-service --system
+sudo panic-monitor --rotate-credential --system
+sudo panic-monitor --reset-password --system
+sudo panic-monitor --healthcheck
+sudo panic-monitor --uninstall-service --system
 
 # Uninstall
 panic-monitor --uninstall-service
@@ -463,11 +506,12 @@ panic-monitor --help
 | **Identity** | |
 | `--init` | Generate signing identity |
 | `--show-identity` | Print Node ID (no password) |
-| `--reset-password` | Transactionally re-seal identity and deployed service credential |
+| `--reset-password [--user\|--system]` | Transactionally re-seal identity and deployed service credential; identity only when no service exists |
 | **Service** | |
-| `--install-service [--user\|--system] [--force]` | Render + enable systemd unit |
-| `--uninstall-service` | Remove systemd unit |
-| `--rotate-credential [--password-from BACKEND]` | Re-encrypt in place or explicitly switch service backend |
+| `--install-service [--user\|--system] [--force] [--password-from BACKEND]` | Transactionally render, validate, health-check, and enable a systemd unit |
+| `--uninstall-service [--user\|--system]` | Remove unit and manifest while preserving state and credentials |
+| `--rotate-credential [--user\|--system] [--password-from BACKEND]` | Re-encrypt in place or explicitly switch service backend |
+| `--install-service --rotate-password` | Deprecated alias for `--rotate-credential` |
 | `--healthcheck` | Exit 0 only when the daemon control socket answers |
 | `--daemon` | Run headless (non-systemd) |
 | `--tui` | Interactive terminal UI |
@@ -501,10 +545,21 @@ panic-monitor --help
 ### Non-systemd / Docker
 
 ```fish
+# Read one password line from standard input
 echo "$PANIC_MONITOR_PASSWORD" | panic-monitor --daemon --password-from stdin
+
+# Read PANIC_MONITOR_PASSWORD from the environment
+PANIC_MONITOR_PASSWORD='...' panic-monitor --daemon --password-from env
+
+# Prompt interactively on the controlling terminal
+panic-monitor --daemon --password-from pinentry
 ```
 
-Set `PANIC_MONITOR_CONFIG_DIR` and `PANIC_MONITOR_DATA_DIR` to mounted volumes.
+These three providers are for direct daemon/container execution only and are
+rejected for service installation. Environment variables expose plaintext to
+the process environment, so prefer standard input or an interactive prompt when
+possible. Set `PANIC_MONITOR_CONFIG_DIR` and `PANIC_MONITOR_DATA_DIR` to mounted
+volumes.
 
 ---
 
@@ -527,6 +582,11 @@ by namespace hardening. Confirm the paths printed by the installer, then re-run
 **Service is active but management commands fail** -- readiness is the control
 socket, not systemd's process state. Run `panic-monitor --healthcheck`; a failed
 install/rotation already rolls back when this check does not pass within 30s.
+
+**Service exits with status 78** -- the daemon found an unrecoverable password,
+identity, control-socket, or configuration error. `RestartPreventExitStatus=78`
+prevents a restart loop. Correct the reported configuration problem, then start
+the service again.
 
 **Scope error** -- root cannot create `--user` deployments and non-root users
 cannot create `--system` deployments. Run the command as the account that will
@@ -563,8 +623,7 @@ consecutive pull failures to an ALIVE peer, it rebuilds the local iroh
 node to escape the stuck path-picker. Watch for `[iroh-refresh]` log
 lines. To verify the rebuild path manually:
 `sudo ip link set docker0 down` (containers become unreachable until
-restored). Upstream fix tracked in
-[docs/network-resilience-roadmap.md](docs/network-resilience-roadmap.md).
+restored).
 
 **Invalid Node ID** -- Node IDs are Ed25519 public keys. Use the value
 from `--show-identity`, not a hand-typed hex string.
@@ -583,7 +642,7 @@ panic-monitor --init && panic-monitor --install-service
 - **Log is authority** -- `peers.json` is a cache re-materialized after each signed append
 - **Delta-based stats pull** -- peers pull each other's stats over STATUS_ALPN every `--stats-interval` using monotonic sequence cursors. First pull = ~50 KB; subsequent pulls = ~5-20 KB (just the new entries since the cursor).
 - **Iroh handles NAT** -- no public IPs or port forwarding required
-- **Six custom ALPNs** -- heartbeat, push, status, logs, sync, shell (see [docs/protocols/](docs/protocols/))
+- **Six custom ALPNs** -- heartbeat, push, status, logs, sync, shell
 - **Uni-stream protocol** -- request/response over two unidirectional QUIC streams (bi-streams proved unreliable in iroh 0.35.0 Python bindings)
 - **Adaptive transport recovery** -- per-peer pull-failure counter (gated on heartbeat ALIVE). After N failures the engine rebuilds the local iroh node to reset a stuck path-picker, with a cooldown to bound repeated rebuilds. Tunable via `--refresh-after-failures` / `--refresh-cooldown`.
 - **Concurrency** -- one asyncio loop (iroh + scheduler), threads for control socket and HTTP dashboards
