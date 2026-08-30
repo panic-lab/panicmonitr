@@ -68,7 +68,7 @@ example_layout.html
 panic-monitor.service
 
 # ───────────────────────────────────────────────────────────────────────
-# Documentation — ship only the README
+# Documentation — ship only the public README and systemd operator guide
 # ───────────────────────────────────────────────────────────────────────
 *.md
 !README.md

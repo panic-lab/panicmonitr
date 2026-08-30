@@ -1,9 +1,43 @@
 # Systemd deployment
 
-Panic Monitor v0.1.4 treats its unit, credential, deployment metadata, and
-password-dependent identity state as one recoverable deployment. A successful
-`systemctl start` is not enough: installation commits only after the daemon's
-control socket answers `panic-monitor --healthcheck`.
+Current Panic Monitor releases treat the unit, credential, deployment metadata,
+and password-dependent identity state as one recoverable deployment. A
+successful `systemctl start` is not enough: installation commits only after the
+daemon's control socket answers `panic-monitor --healthcheck`. This deployment
+model was introduced in v0.1.4 and remains the v0.1.5 behavior.
+
+## Binary install versus service provisioning
+
+The public installer only installs or upgrades the executable:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/panic-lab/panicmonitr/main/install.sh | sh
+```
+
+It requires a release checksum, runs the candidate's `--version` and
+`--selftest`, and atomically replaces the binary. It does not create an
+identity, install a unit, or choose a credential backend. Those are separate,
+explicit steps:
+
+```sh
+panic-monitor --init
+panic-monitor --install-service
+```
+
+For a root-owned system deployment, install the binary globally and keep every
+state-changing command in the same scope:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/panic-lab/panicmonitr/main/install.sh | sudo sh
+sudo /usr/local/bin/panic-monitor --init
+sudo /usr/local/bin/panic-monitor --install-service --system
+```
+
+Re-running `install.sh` never renders a unit or changes the installed backend.
+The service lifecycle supports exactly two unattended credential backends:
+`systemd-creds` after a successful scoped consumer probe, and host-bound
+`machine-id` as the automatic fallback. It does not depend on a graphical login
+session or desktop credential service.
 
 ## Scope and state
 
@@ -178,9 +212,11 @@ readiness endpoint.
 ## Binary upgrades
 
 `install.sh` requires a matching entry in the release `checksums.txt`, verifies
-and smoke-tests the candidate before replacement, and stages it on the
-destination filesystem for an atomic rename. It never re-renders the unit or
-changes `deployment.json`.
+the candidate SHA-256, runs `--version` and `--selftest` before replacement, and
+stages it on the destination filesystem for an atomic rename. It never
+re-renders the unit or changes `deployment.json`. Set
+`PANIC_MONITOR_VERSION=vX.Y.Z` on the installer process to select an exact
+published tag; `PANIC_MONITOR_BINDIR` selects the destination directory.
 
 If the service was active, the installer restarts it and waits up to 30 seconds
 for `--healthcheck`. Failure restores the retained old binary, restarts it, and

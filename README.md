@@ -51,16 +51,25 @@ ready-to-run program for your computer and sets it up:
 curl -fsSL https://raw.githubusercontent.com/panic-lab/panicmonitr/main/install.sh | sh
 ```
 
-That's the whole install. It figures out which build your machine needs,
-downloads it, requires and verifies the release SHA-256 checksum, and adds the
-`panic-monitor` command. Works on **Linux** -- both regular PCs/servers
-(`x86_64`) and ARM boards like the Raspberry Pi (`aarch64`), on any reasonably
-modern system (Debian 12+, Ubuntu 22.04+, Fedora 36+, or newer).
+This installs the release binary only. It figures out which build your machine
+needs, downloads it, requires and verifies the release SHA-256 checksum, runs
+`--version` and `--selftest`, and atomically installs the `panic-monitor`
+command. It does **not** create an identity, write a service unit, or store a
+service password; the explicit `--init` and `--install-service` commands in
+[Quick start](#quick-start) perform those steps.
 
-- **Want it available for every user on the machine?** Run it with `sudo`:
+The binary supports **Linux** on regular PCs/servers (`x86_64`) and ARM boards
+such as the Raspberry Pi (`aarch64`), on Debian 12+, Ubuntu 22.04+, Fedora 36+,
+or another distribution with glibc 2.35 or newer.
+
+- **Want the binary available for every user on the machine?** Install it into
+  `/usr/local/bin` with `sudo`:
   ```sh
   curl -fsSL https://raw.githubusercontent.com/panic-lab/panicmonitr/main/install.sh | sudo sh
   ```
+  This still installs only the binary. Continue without `sudo` for a per-user
+  service, or use `sudo` consistently for both `--init` and
+  `--install-service --system` when you deliberately want a system service.
 - **Prefer to read a script before running it?** (Good instinct.) Download
   [`install.sh`](install.sh), open it in a text editor, then run `sh install.sh`.
 - **See `panic-monitor: command not found` afterwards?** The installer prints
@@ -70,6 +79,23 @@ modern system (Debian 12+, Ubuntu 22.04+, Fedora 36+, or newer).
   ```sh
   echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc && source ~/.bashrc
   ```
+
+The installer accepts two environment variables. Put them on the `sh` side of
+the pipe so they reach the installer rather than `curl`:
+
+```sh
+# Install one exact release instead of the latest release
+curl -fsSL https://raw.githubusercontent.com/panic-lab/panicmonitr/main/install.sh \
+  | PANIC_MONITOR_VERSION=v0.1.5 sh
+
+# Select an explicit destination directory
+curl -fsSL https://raw.githubusercontent.com/panic-lab/panicmonitr/main/install.sh \
+  | PANIC_MONITOR_BINDIR="$HOME/.local/bin" sh
+```
+
+`PANIC_MONITOR_VERSION` must be a release tag such as `v0.1.5`.
+`PANIC_MONITOR_BINDIR` defaults to `/usr/local/bin` for root (or when it is
+writable) and otherwise to `~/.local/bin`.
 
 ### From source (developers)
 
@@ -100,6 +126,10 @@ restart or readiness check atomically restores the previous binary, restarts it,
 verifies recovery, and exits non-zero. An inactive service remains inactive.
 Binary upgrades never re-render the unit or select a different credential
 backend.
+
+To pin an upgrade or downgrade to a specific published release, pass
+`PANIC_MONITOR_VERSION` exactly as shown above. The same mandatory checksum,
+smoke-test, active-service health check, and rollback rules apply.
 
 ---
 
@@ -134,8 +164,10 @@ authorize the change.
 
 ## Prerequisites
 
-- **Linux** with systemd and `systemd-analyze` (see the capability-based
-  password policy below)
+- **Linux** with `curl` or `wget`, plus `sha256sum`, for the release installer
+- **systemd**, `systemctl`, and `systemd-analyze` for `--install-service`
+  (`systemd-creds` is optional because capability probing can select the
+  machine-ID backend)
 - **Python 3.12+** -- only for the *from source* install; the prebuilt binary bundles its own
 - **Docker** (optional -- pass `--no-docker` to skip container stats)
 
@@ -177,7 +209,9 @@ secret. Prefer `systemd-creds` where the real consumer probe succeeds.
 
 Service installation accepts only `systemd-creds` and `machine-id`. The `env`,
 `stdin`, and `pinentry` providers remain available for direct daemon/container
-execution and are rejected for services with an actionable error.
+execution and are rejected for services with an actionable error. Service
+startup therefore has no dependency on a logged-in graphical session or a
+desktop credential service.
 
 ---
 
