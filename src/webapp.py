@@ -2,6 +2,7 @@
 
 Serves:
   GET /              → single-page dashboard (rendered once; everything else polls JSON)
+  GET /terminal/<id> → dedicated full-viewport terminal for one local/peer node
   GET /api/dashboard → consolidated JSON: own_stats, peers, counts, chart series
 
 The dashboard is a static shell that polls ``/api/dashboard`` on a
@@ -18,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+import uuid
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Optional
 
@@ -52,9 +54,81 @@ import re
 # bound that also covers human container names. Restrict charset to keep the
 # URL path strictly defensive: letters, digits, dash, dot, underscore.
 _CONTAINER_REF_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+_SHELL_CLIENT_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 
 from src import IST
+from src.alpn.framing import SHELL_MAX_SESSIONS
 from src.schema import SyncStatus
+
+
+class ShellLeaseRegistry:
+    """Thread-safe ownership for browser-backed terminal sessions.
+
+    The dashboard is served by a threaded Werkzeug server, so two tabs can
+    reach the WebSocket route concurrently.  A browser-side lock would only be
+    advisory; this registry is the authority that guarantees one terminal per
+    node and a bounded number of dashboard terminals overall.
+    """
+
+    def __init__(self, max_sessions: int = SHELL_MAX_SESSIONS) -> None:
+        self._max_sessions = max_sessions
+        self._lock = threading.Lock()
+        self._leases: dict[str, dict[str, str]] = {}
+
+    @property
+    def max_sessions(self) -> int:
+        return self._max_sessions
+
+    def acquire(
+        self, node_id: str, *, surface: str, client_id: str
+    ) -> tuple[str | None, str | None]:
+        """Return ``(token, None)`` or ``(None, reason)`` atomically."""
+        with self._lock:
+            if node_id in self._leases:
+                if self._leases[node_id]["client_id"] == client_id:
+                    return None, "stale-owner"
+                return None, "duplicate"
+            if len(self._leases) >= self._max_sessions:
+                return None, "capacity"
+            token = uuid.uuid4().hex
+            self._leases[node_id] = {
+                "token": token,
+                "node_id": node_id,
+                "surface": surface,
+                "client_id": client_id,
+                "state": "connecting",
+                "started_at": datetime.now(IST).isoformat(),
+            }
+            return token, None
+
+    def mark_connected(self, node_id: str, token: str) -> None:
+        """Promote a connecting lease without letting an old owner mutate it."""
+        with self._lock:
+            lease = self._leases.get(node_id)
+            if lease is not None and lease["token"] == token:
+                lease["state"] = "connected"
+
+    def release(self, node_id: str, token: str) -> bool:
+        """Release only when *token* still owns *node_id*."""
+        with self._lock:
+            lease = self._leases.get(node_id)
+            if lease is None or lease["token"] != token:
+                return False
+            del self._leases[node_id]
+            return True
+
+    def snapshot(self) -> list[dict[str, str]]:
+        """Return the authenticated dashboard's public, token-free view."""
+        with self._lock:
+            return [
+                {
+                    "node_id": lease["node_id"],
+                    "surface": lease["surface"],
+                    "state": lease["state"],
+                    "started_at": lease["started_at"],
+                }
+                for lease in self._leases.values()
+            ]
 
 # ---------------------------------------------------------------------------
 # Brand: ASCII banner rendered as SVG. Sourced from paniclab's OurProducts
@@ -111,6 +185,224 @@ def _ascii_to_svg(ascii_art: str) -> str:
 
 
 _ASCII_SVG = _ascii_to_svg(_ASCII_PANICMONITR)
+
+
+# Shared by the embedded dashboard terminal and the dedicated full-tab page.
+# Keeping this inline preserves the one-file/PyInstaller packaging model while
+# avoiding two subtly different implementations of the binary shell framing.
+_TERMINAL_CLIENT_JS = r"""
+(function () {
+  'use strict';
+
+  const TERM_DATA = 0x00;
+  const TERM_RESIZE = 0x01;
+  const TERM_CLOSE = 0x02;
+  const TERM_EXIT = 0x03;
+  const CHANNEL_NAME = 'panic-monitor-shells';
+
+  function clientId(surface) {
+    const key = 'panic-monitor.shell-client.' + surface;
+    let value = sessionStorage.getItem(key);
+    if (!value) {
+      if (window.crypto && typeof window.crypto.randomUUID === 'function') {
+        value = window.crypto.randomUUID();
+      } else {
+        value = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2);
+      }
+      sessionStorage.setItem(key, value);
+    }
+    return value;
+  }
+
+  class PanicTerminal {
+    constructor(options) {
+      this.host = options.host;
+      this.nodeId = options.nodeId;
+      this.surface = options.surface || 'embedded';
+      this.onState = options.onState || function () {};
+      this.clientId = clientId(this.surface);
+      this.term = null;
+      this.fit = null;
+      this.ws = null;
+      this.resizeObserver = null;
+      this.retryTimer = null;
+      this.retryUntil = 0;
+      this.manualClose = false;
+      this.state = 'idle';
+      this.channel = typeof BroadcastChannel === 'function'
+        ? new BroadcastChannel(CHANNEL_NAME) : null;
+    }
+
+    _setState(state, message) {
+      this.state = state;
+      this.onState(state, message || '');
+      if (this.channel) {
+        this.channel.postMessage({
+          type: 'shell-state', nodeId: this.nodeId, surface: this.surface,
+          state: state, clientId: this.clientId,
+        });
+      }
+    }
+
+    _disposeTerminal() {
+      if (this.resizeObserver) {
+        try { this.resizeObserver.disconnect(); } catch (_) {}
+      }
+      if (this.term) {
+        try { this.term.dispose(); } catch (_) {}
+      }
+      this.resizeObserver = null;
+      this.term = null;
+      this.fit = null;
+      this.host.innerHTML = '';
+    }
+
+    _sendResize() {
+      if (!this.term || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+      const frame = new Uint8Array(5);
+      frame[0] = TERM_RESIZE;
+      const view = new DataView(frame.buffer);
+      view.setUint16(1, this.term.rows);
+      view.setUint16(3, this.term.cols);
+      this.ws.send(frame);
+    }
+
+    fitNow() {
+      if (!this.fit) return;
+      try {
+        this.fit.fit();
+        this._sendResize();
+      } catch (_) {}
+    }
+
+    connect(isRetry) {
+      if (typeof Terminal === 'undefined' || typeof FitAddon === 'undefined') {
+        this._setState('error', 'xterm.js failed to load');
+        return;
+      }
+      if (this.ws && (this.ws.readyState === WebSocket.OPEN ||
+                      this.ws.readyState === WebSocket.CONNECTING)) return;
+
+      if (!isRetry) {
+        this.retryUntil = this.surface === 'tab' ? Date.now() + 8000 : 0;
+      }
+      if (this.retryTimer) clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+      this.manualClose = false;
+      this._disposeTerminal();
+
+      const term = new Terminal({
+        fontFamily: 'JetBrains Mono, monospace', fontSize: 13,
+        cursorBlink: true, scrollback: 10000,
+        theme: { background: '#000000' },
+      });
+      const fit = new FitAddon.FitAddon();
+      term.loadAddon(fit);
+      term.open(this.host);
+      this.term = term;
+      this.fit = fit;
+      this.fitNow();
+
+      const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+      const query = new URLSearchParams({
+        surface: this.surface,
+        client: this.clientId,
+      });
+      const ws = new WebSocket(
+        proto + '://' + location.host + '/api/node/' +
+        encodeURIComponent(this.nodeId) + '/shell?' + query.toString()
+      );
+      ws.binaryType = 'arraybuffer';
+      this.ws = ws;
+      this._setState('connecting', isRetry ? 'waiting for previous session to close…' : 'connecting…');
+
+      ws.onopen = () => {
+        if (this.ws !== ws) return;
+        this.retryUntil = 0;
+        this._setState('connected', 'connected');
+        this.fitNow();
+        term.focus();
+      };
+      ws.onmessage = (event) => {
+        const data = new Uint8Array(event.data);
+        if (!data.length) return;
+        if (data[0] === TERM_DATA) {
+          term.write(data.subarray(1));
+        } else if (data[0] === TERM_EXIT) {
+          const code = data.length >= 5 ? new DataView(data.buffer).getInt32(1) : -1;
+          term.write('\r\n[session ended' + (code >= 0 ? ': exit ' + code : '') + ']\r\n');
+          this._setState('ended', 'session ended');
+          try { ws.close(); } catch (_) {}
+        }
+      };
+      ws.onerror = () => {
+        if (this.ws === ws && this.state !== 'ended') {
+          this._setState('error', 'connection error');
+        }
+      };
+      ws.onclose = (event) => {
+        if (this.ws === ws) this.ws = null;
+        if (!this.manualClose && event.code === 1012 &&
+            this.surface === 'tab' && Date.now() < this.retryUntil) {
+          this._setState('connecting', 'waiting for previous session to close…');
+          this.retryTimer = setTimeout(() => this.connect(true), 400);
+          return;
+        }
+        if (this.manualClose) {
+          this._setState('idle', 'not connected');
+        } else if (event.code === 1008) {
+          this._setState('blocked', event.reason || 'terminal already open for this PC');
+        } else if (event.code === 1013) {
+          this._setState('capacity', event.reason || 'terminal capacity reached');
+        } else if (this.state !== 'ended') {
+          this._setState('disconnected', event.reason || 'disconnected');
+        }
+      };
+
+      const encoder = new TextEncoder();
+      term.onData((text) => {
+        if (ws.readyState !== WebSocket.OPEN) return;
+        const payload = encoder.encode(text);
+        const frame = new Uint8Array(payload.length + 1);
+        frame[0] = TERM_DATA;
+        frame.set(payload, 1);
+        ws.send(frame);
+      });
+      term.onResize(() => this._sendResize());
+      this.resizeObserver = new ResizeObserver(() => this.fitNow());
+      this.resizeObserver.observe(this.host);
+    }
+
+    disconnect() {
+      this.manualClose = true;
+      this.retryUntil = 0;
+      if (this.retryTimer) clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+      const ws = this.ws;
+      if (!ws) {
+        this._setState('idle', 'not connected');
+        return;
+      }
+      try {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(new Uint8Array([TERM_CLOSE]));
+        }
+        ws.close();
+      } catch (_) {}
+    }
+
+    destroy() {
+      this.disconnect();
+      this._disposeTerminal();
+      if (this.channel) this.channel.close();
+      this.channel = null;
+    }
+  }
+
+  window.PanicTerminal = PanicTerminal;
+  window.PANIC_SHELL_CHANNEL = CHANNEL_NAME;
+})();
+"""
 
 
 # ---------------------------------------------------------------------------
@@ -277,7 +569,7 @@ body {
 .ap-msg.ok { color: var(--accent); }
 
 /* ─── Terminal ──────────────────────────────────────────────────────── */
-.term-controls { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
+.term-controls { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; flex-wrap: wrap; }
 .term-status { font-size: 0.62rem; color: var(--text-dim); letter-spacing: 1px; }
 .term-status.connected { color: var(--accent); }
 .term-status.error { color: var(--red); }
@@ -730,6 +1022,7 @@ footer.foot {
       <div class="card-label">[Terminal]</div>
       <div class="term-controls">
         <button class="btn" id="term-open">Open shell</button>
+        <button class="btn" id="term-open-tab">Open shell in new tab</button>
         <button class="btn" id="term-close" style="display:none">Disconnect</button>
         <span class="term-status" id="term-status">not connected</span>
       </div>
@@ -757,6 +1050,7 @@ footer.foot {
   <footer class="foot">panic-monitor // p2p mesh // built on iroh</footer>
 </div>
 
+<script>{{ terminal_client_js | safe }}</script>
 <script>
 (function () {
   'use strict';
@@ -928,116 +1222,187 @@ footer.foot {
     for (const el of sidebar.querySelectorAll('.mon-row'))
       el.classList.toggle('selected', el.dataset.id === nid);
     paintDetails();
+    syncTerminalControls();
   }
 
   // ── Terminal (interactive remote shell over WebSocket) ───────────────
-  const TERM_DATA = 0x00, TERM_RESIZE = 0x01, TERM_CLOSE = 0x02, TERM_EXIT = 0x03;
-  const termState = { term: null, fit: null, ws: null, ro: null, nid: null };
+  const termState = { client: null, nid: null, state: 'idle', message: '' };
+  let activeShellSessions = new Map();
+  let shellCapacity = 4;
+  const shellWindows = new Map();
   const termHost = $('term-host');
   const termOpenBtn = $('term-open');
+  const termOpenTabBtn = $('term-open-tab');
   const termCloseBtn = $('term-close');
   const termStatusEl = $('term-status');
+  const shellChannel = typeof BroadcastChannel === 'function'
+    ? new BroadcastChannel(window.PANIC_SHELL_CHANNEL) : null;
 
   function setTermStatus(text, cls) {
     termStatusEl.textContent = text;
     termStatusEl.className = 'term-status' + (cls ? ' ' + cls : '');
   }
 
-  function sendResize() {
-    const t = termState.term, ws = termState.ws;
-    if (!t || !ws || ws.readyState !== WebSocket.OPEN) return;
-    const b = new Uint8Array(5);
-    b[0] = TERM_RESIZE;
-    new DataView(b.buffer).setUint16(1, t.rows);
-    new DataView(b.buffer).setUint16(3, t.cols);
-    ws.send(b);
+  function embeddedActiveFor(nid) {
+    return termState.client && termState.nid === nid &&
+      (termState.state === 'connecting' || termState.state === 'connected');
+  }
+
+  function syncTerminalControls() {
+    const nid = selectedNodeId;
+    if (!nid) return;
+    const ownEmbedded = embeddedActiveFor(nid);
+    const lease = activeShellSessions.get(nid);
+    const atCapacity = activeShellSessions.size >= shellCapacity && !lease;
+
+    termOpenBtn.style.display = ownEmbedded ? 'none' : 'inline-block';
+    termCloseBtn.style.display = ownEmbedded ? 'inline-block' : 'none';
+    termOpenTabBtn.style.display = 'inline-block';
+
+    if (ownEmbedded) {
+      termOpenTabBtn.disabled = true;
+      termOpenTabBtn.textContent = 'Open shell in new tab';
+      termOpenTabBtn.title = 'Disconnect the embedded shell before opening it in a new tab.';
+      return;
+    }
+
+    if (lease) {
+      termOpenBtn.disabled = true;
+      if (lease.surface === 'tab') {
+        termOpenTabBtn.disabled = false;
+        termOpenTabBtn.textContent = 'Focus shell tab';
+        termOpenTabBtn.title = 'Bring the existing terminal for this PC forward.';
+        setTermStatus(lease.state === 'connecting' ? 'opening in another tab…' : 'open in another tab', 'connected');
+      } else {
+        termOpenTabBtn.disabled = true;
+        termOpenTabBtn.textContent = 'Open shell in new tab';
+        termOpenTabBtn.title = 'This PC already has an embedded terminal open in another dashboard tab.';
+        setTermStatus('shell open in another dashboard tab', 'connected');
+      }
+      return;
+    }
+
+    termOpenBtn.disabled = atCapacity;
+    termOpenTabBtn.disabled = atCapacity;
+    termOpenTabBtn.textContent = 'Open shell in new tab';
+    termOpenTabBtn.title = '';
+    if (atCapacity) {
+      setTermStatus('terminal capacity reached (' + shellCapacity + ')', 'error');
+    } else if (termState.client && termState.nid === nid && termState.state !== 'idle') {
+      setTermStatus(termState.message || termState.state,
+        termState.state === 'error' || termState.state === 'blocked' || termState.state === 'capacity' ? 'error' : '');
+    } else {
+      setTermStatus('not connected');
+    }
   }
 
   function openTerminal(nid) {
-    if (typeof Terminal === 'undefined') {
-      setTermStatus('xterm.js failed to load', 'error');
+    if (!nid || activeShellSessions.has(nid) || activeShellSessions.size >= shellCapacity) {
+      syncTerminalControls();
       return;
     }
     closeTerminal();
     termState.nid = nid;
+    termState.state = 'connecting';
+    termState.message = 'connecting…';
     termHost.style.display = 'block';
-    termOpenBtn.style.display = 'none';
-    termCloseBtn.style.display = 'inline-block';
-    setTermStatus('connecting...');
-
-    const term = new Terminal({
-      fontFamily: 'JetBrains Mono, monospace', fontSize: 13,
-      cursorBlink: true, scrollback: 5000,
-      theme: { background: '#000000' },
+    termState.client = new window.PanicTerminal({
+      host: termHost,
+      nodeId: nid,
+      surface: 'embedded',
+      onState: (state, message) => {
+        termState.state = state;
+        termState.message = message;
+        if (selectedNodeId === nid) {
+          setTermStatus(message || state,
+            state === 'connected' ? 'connected' :
+            (state === 'error' || state === 'blocked' || state === 'capacity' ? 'error' : ''));
+          syncTerminalControls();
+        }
+        if (!['connecting', 'connected'].includes(state)) setTimeout(pollOnce, 0);
+      },
     });
-    const fit = new FitAddon.FitAddon();
-    term.loadAddon(fit);
-    term.open(termHost);
-    fit.fit();
-    termState.term = term;
-    termState.fit = fit;
-
-    const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-    const ws = new WebSocket(proto + '://' + location.host + '/api/node/' + nid + '/shell');
-    ws.binaryType = 'arraybuffer';
-    termState.ws = ws;
-    const enc = new TextEncoder();
-
-    ws.onopen = () => {
-      setTermStatus('connected', 'connected');
-      sendResize();
-      term.focus();
-    };
-    ws.onmessage = (ev) => {
-      const u = new Uint8Array(ev.data);
-      if (!u.length) return;
-      const tag = u[0];
-      if (tag === TERM_DATA) {
-        term.write(u.subarray(1));
-      } else if (tag === TERM_EXIT) {
-        term.write(String.fromCharCode(13, 10) + '[session ended]' + String.fromCharCode(13, 10));
-        setTermStatus('session ended');
-        try { ws.close(); } catch (e) {}
-      }
-    };
-    ws.onerror = () => setTermStatus('connection error', 'error');
-    ws.onclose = () => { if (termState.ws === ws) setTermStatus('disconnected'); };
-
-    term.onData((d) => {
-      if (ws.readyState !== WebSocket.OPEN) return;
-      const payload = enc.encode(d);
-      const frame = new Uint8Array(payload.length + 1);
-      frame[0] = TERM_DATA;
-      frame.set(payload, 1);
-      ws.send(frame);
-    });
-    term.onResize(() => sendResize());
-
-    const ro = new ResizeObserver(() => { try { fit.fit(); } catch (e) {} });
-    ro.observe(termHost);
-    termState.ro = ro;
+    termState.client.connect(false);
+    syncTerminalControls();
   }
 
   function closeTerminal() {
-    if (termState.ws) {
-      try {
-        if (termState.ws.readyState === WebSocket.OPEN) {
-          termState.ws.send(new Uint8Array([TERM_CLOSE]));
-        }
-        termState.ws.close();
-      } catch (e) {}
-    }
-    if (termState.ro) { try { termState.ro.disconnect(); } catch (e) {} }
-    if (termState.term) { try { termState.term.dispose(); } catch (e) {} }
-    termState.term = termState.fit = termState.ws = termState.ro = termState.nid = null;
+    if (termState.client) termState.client.destroy();
+    termState.client = null;
+    termState.nid = null;
+    termState.state = 'idle';
+    termState.message = '';
     termHost.style.display = 'none';
     termHost.innerHTML = '';
-    termOpenBtn.style.display = 'inline-block';
-    termCloseBtn.style.display = 'none';
-    setTermStatus('not connected');
+    if (selectedNodeId) syncTerminalControls();
+  }
+
+  function focusTerminalTab(nid) {
+    const existing = shellWindows.get(nid);
+    if (existing && !existing.closed) {
+      try { existing.focus(); } catch (_) {}
+      return;
+    }
+    if (shellChannel) {
+      shellChannel.postMessage({ type: 'focus-shell', nodeId: nid });
+    }
+    setTermStatus('terminal already open — switch to its existing tab', 'connected');
+  }
+
+  function openTerminalTab(nid) {
+    if (!nid || embeddedActiveFor(nid)) {
+      setTermStatus('disconnect the embedded shell first', 'error');
+      return;
+    }
+    const knownWindow = shellWindows.get(nid);
+    if (knownWindow && !knownWindow.closed) {
+      try { knownWindow.focus(); } catch (_) {}
+      return;
+    }
+    const lease = activeShellSessions.get(nid);
+    if (lease) {
+      if (lease.surface === 'tab') focusTerminalTab(nid);
+      else setTermStatus('shell open in another dashboard tab', 'connected');
+      return;
+    }
+    if (activeShellSessions.size >= shellCapacity) {
+      setTermStatus('terminal capacity reached (' + shellCapacity + ')', 'error');
+      return;
+    }
+    const name = 'panic-shell-' + nid;
+    const child = window.open('/terminal/' + encodeURIComponent(nid), name);
+    if (!child) {
+      setTermStatus('popup blocked — allow tabs for this site', 'error');
+      return;
+    }
+    shellWindows.set(nid, child);
+    activeShellSessions.set(nid, { node_id: nid, surface: 'tab', state: 'connecting', hint: true });
+    try { child.focus(); } catch (_) {}
+    syncTerminalControls();
+  }
+
+  if (shellChannel) {
+    shellChannel.onmessage = (event) => {
+      const message = event.data || {};
+      if (message.type !== 'shell-state' || !message.nodeId) return;
+      if (message.state === 'connecting' || message.state === 'connected') {
+        activeShellSessions.set(message.nodeId, {
+          node_id: message.nodeId, surface: message.surface,
+          state: message.state, hint: true, clientId: message.clientId,
+        });
+      } else {
+        const current = activeShellSessions.get(message.nodeId);
+        if (current && current.hint && current.clientId === message.clientId) {
+          activeShellSessions.delete(message.nodeId);
+        }
+        setTimeout(pollOnce, 0);
+      }
+      if (selectedNodeId === message.nodeId) syncTerminalControls();
+    };
   }
 
   termOpenBtn.onclick = () => { if (selectedNodeId) openTerminal(selectedNodeId); };
+  termOpenTabBtn.onclick = () => { if (selectedNodeId) openTerminalTab(selectedNodeId); };
   termCloseBtn.onclick = closeTerminal;
 
   // ── Remove peer ──────────────────────────────────────────────────────
@@ -1541,6 +1906,11 @@ footer.foot {
       const d = await r.json();
       ownNodeId = getNodeId(d);
       setText(nodeVal, ownNodeId ? ownNodeId.slice(0, 12) + '...' + ownNodeId.slice(-4) : '—');
+      activeShellSessions = new Map(
+        (Array.isArray(d.shell_sessions) ? d.shell_sessions : [])
+          .map((item) => [item.node_id, item])
+      );
+      shellCapacity = Number.isInteger(d.shell_capacity) ? d.shell_capacity : 4;
 
       // Build unified nodes list — local node pinned first, peers after.
       const localNode = ownNodeId ? {
@@ -1572,6 +1942,7 @@ footer.foot {
 
       paintSidebar();
       paintDetails();
+      syncTerminalControls();
 
       statusText.textContent = 'live · ' + new Date().toLocaleTimeString();
       liveDot.className = 'live-dot';
@@ -1780,6 +2151,140 @@ body {
 """
 
 
+_TERMINAL_PAGE_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>{{ alias }} · terminal · panic-monitor</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/xterm@5.3.0/css/xterm.min.css">
+<script src="https://cdn.jsdelivr.net/npm/xterm@5.3.0/lib/xterm.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/xterm-addon-fit@0.8.0/lib/xterm-addon-fit.min.js"></script>
+<style>
+:root {
+  --bg: rgb(12, 11, 15); --panel: rgb(22, 20, 28);
+  --text: rgb(205, 195, 178); --bright: rgb(242, 236, 222);
+  --muted: rgb(148, 136, 115); --dim: rgb(96, 86, 70);
+  --accent: rgb(220, 130, 40); --teal: rgb(42, 192, 168);
+  --red: rgb(224, 85, 85); --border: rgba(255, 240, 210, 0.10);
+}
+* { box-sizing: border-box; }
+html, body { width: 100%; height: 100%; margin: 0; overflow: hidden; }
+body {
+  display: flex; flex-direction: column; background: var(--bg); color: var(--text);
+  font-family: 'JetBrains Mono', monospace; font-size: 13px;
+}
+.terminal-bar {
+  flex: 0 0 auto; min-height: 58px; display: flex; align-items: center;
+  gap: 14px; padding: 10px 16px; background: var(--panel);
+  border-bottom: 1px solid var(--border); flex-wrap: wrap;
+}
+.identity { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.identity strong { color: var(--bright); font-size: 0.86rem; letter-spacing: 0.5px; }
+.identity code { color: var(--dim); font-size: 0.61rem; }
+.spacer { flex: 1; }
+.status { color: var(--muted); font-size: 0.64rem; letter-spacing: 1px; }
+.status.connected { color: var(--teal); }
+.status.error { color: var(--red); }
+.btn, .back {
+  border: 1px solid var(--dim); background: transparent; color: var(--text);
+  padding: 6px 10px; font: inherit; font-size: 0.64rem; text-decoration: none;
+  cursor: pointer;
+}
+.btn:hover, .back:hover { border-color: var(--accent); color: var(--bright); }
+.btn:disabled { opacity: 0.4; cursor: not-allowed; }
+.terminal-main { flex: 1 1 auto; min-height: 0; padding: 8px; background: #000; }
+#terminal-host { width: 100%; height: 100%; }
+#terminal-host .xterm { height: 100%; }
+@media (max-width: 720px) {
+  .terminal-bar { gap: 8px; padding: 8px; }
+  .identity { width: 100%; }
+  .spacer { display: none; }
+}
+</style>
+</head>
+<body>
+  <header class="terminal-bar">
+    <a class="back" href="/">← Dashboard</a>
+    <div class="identity">
+      <strong>{{ alias }}</strong>
+      <code>{{ short_node_id }}</code>
+    </div>
+    <span class="spacer"></span>
+    <span class="status" id="terminal-status">connecting…</span>
+    <button class="btn" id="terminal-reconnect" style="display:none">Reconnect</button>
+    <button class="btn" id="terminal-disconnect">Disconnect</button>
+    <button class="btn" id="terminal-fullscreen">Enter fullscreen</button>
+  </header>
+  <main class="terminal-main"><div id="terminal-host"></div></main>
+
+  <script>{{ terminal_client_js | safe }}</script>
+  <script>
+  (function () {
+    'use strict';
+    const nodeId = {{ node_id | tojson }};
+    const host = document.getElementById('terminal-host');
+    const status = document.getElementById('terminal-status');
+    const reconnect = document.getElementById('terminal-reconnect');
+    const disconnect = document.getElementById('terminal-disconnect');
+    const fullscreen = document.getElementById('terminal-fullscreen');
+    const activeStates = new Set(['connecting', 'connected']);
+
+    const terminal = new window.PanicTerminal({
+      host: host,
+      nodeId: nodeId,
+      surface: 'tab',
+      onState: (state, message) => {
+        status.textContent = message || state;
+        status.className = 'status' + (state === 'connected' ? ' connected' :
+          (state === 'error' || state === 'blocked' || state === 'capacity' ? ' error' : ''));
+        const active = activeStates.has(state);
+        disconnect.style.display = active ? 'inline-block' : 'none';
+        reconnect.style.display = active ? 'none' : 'inline-block';
+      },
+    });
+
+    const focusChannel = typeof BroadcastChannel === 'function'
+      ? new BroadcastChannel(window.PANIC_SHELL_CHANNEL) : null;
+    if (focusChannel) {
+      focusChannel.onmessage = (event) => {
+        const message = event.data || {};
+        if (message.type === 'focus-shell' && message.nodeId === nodeId) {
+          try { window.focus(); } catch (_) {}
+        }
+      };
+    }
+
+    reconnect.onclick = () => terminal.connect(false);
+    disconnect.onclick = () => terminal.disconnect();
+    fullscreen.onclick = async () => {
+      try {
+        if (document.fullscreenElement) await document.exitFullscreen();
+        else await document.documentElement.requestFullscreen();
+      } catch (_) {
+        status.textContent = 'fullscreen request was denied by the browser';
+        status.className = 'status error';
+      }
+    };
+    document.addEventListener('fullscreenchange', () => {
+      fullscreen.textContent = document.fullscreenElement ? 'Exit fullscreen' : 'Enter fullscreen';
+      terminal.fitNow();
+    });
+    window.addEventListener('pagehide', () => {
+      terminal.destroy();
+      if (focusChannel) focusChannel.close();
+    });
+
+    terminal.connect(false);
+  })();
+  </script>
+</body>
+</html>
+"""
+
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -1961,7 +2466,7 @@ table.inc .dur {{ color: var(--accent-light); font-variant-numeric:tabular-nums;
 # terminal bytes (xterm.js owns UTF-8 reassembly).
 # ---------------------------------------------------------------------------
 
-def _serve_peer_shell(ws, engine, nid: str) -> None:
+def _serve_peer_shell(ws, engine, nid: str, on_connected=None) -> None:
     """Relay a browser WebSocket to a peer shell over SHELL_ALPN.
 
     Full-duplex needs two threads because flask-sock's ``ws.receive()`` blocks:
@@ -1979,10 +2484,13 @@ def _serve_peer_shell(ws, engine, nid: str) -> None:
         ws.close()
         return
 
+    fut = None
     try:
         fut = _asyncio.run_coroutine_threadsafe(engine.open_peer_shell(nid), loop)
         session = fut.result(timeout=35)
     except Exception as exc:  # noqa: BLE001
+        if fut is not None:
+            fut.cancel()
         msg = exc.message() if hasattr(exc, "message") else str(exc)
         try:
             ws.send(bytes([SHELL_TAG_DATA]) + f"\r\nshell error: {msg}\r\n".encode())
@@ -1990,6 +2498,9 @@ def _serve_peer_shell(ws, engine, nid: str) -> None:
             pass
         ws.close()
         return
+
+    if on_connected is not None:
+        on_connected()
 
     def _peer_to_browser() -> None:
         try:
@@ -2026,7 +2537,7 @@ def _serve_peer_shell(ws, engine, nid: str) -> None:
         relay.join(timeout=5)
 
 
-def _serve_local_shell(ws, engine) -> None:
+def _serve_local_shell(ws, engine, on_connected=None) -> None:
     """Spawn a PTY bash on THIS node and relay it to the browser directly.
 
     No iroh round-trip (a node can't dial itself), so the pty lives entirely in
@@ -2067,6 +2578,9 @@ def _serve_local_shell(ws, engine) -> None:
         ws.close()
         return
     _os.close(slave_fd)
+
+    if on_connected is not None:
+        on_connected()
 
     stop = threading.Event()
 
@@ -2147,6 +2661,63 @@ def _serve_local_shell(ws, engine) -> None:
         reader.join(timeout=2)
 
 
+def _serve_browser_shell(
+    ws,
+    engine,
+    registry: ShellLeaseRegistry,
+    nid: str,
+    *,
+    surface: str,
+    client_id: str,
+) -> None:
+    """Acquire the per-node browser lease and run the appropriate relay."""
+    token, reason = registry.acquire(nid, surface=surface, client_id=client_id)
+    if token is None:
+        if reason == "capacity":
+            ws.close(1013, f"terminal capacity reached ({registry.max_sessions})")
+        elif reason == "stale-owner":
+            ws.close(1012, "previous terminal session is still closing")
+        else:
+            ws.close(1008, "terminal already open for this PC")
+        return
+
+    def _connected() -> None:
+        registry.mark_connected(nid, token)
+
+    try:
+        if nid == engine.node_id:
+            _serve_local_shell(ws, engine, on_connected=_connected)
+        else:
+            _serve_peer_shell(ws, engine, nid, on_connected=_connected)
+    finally:
+        registry.release(nid, token)
+
+
+def _resolve_shell_alias(engine, nid: str) -> str | None:
+    """Resolve a known local/peer node to the label shown in a terminal tab."""
+    if nid == getattr(engine, "node_id", None):
+        try:
+            stats = engine.get_own_stats() or {}
+            return stats.get("hostname") or "local node"
+        except Exception:  # noqa: BLE001
+            return "local node"
+
+    try:
+        for state in engine.get_device_states():
+            if state.entry.node_id == nid:
+                return state.entry.alias or (nid[:12] + "…")
+    except Exception:  # noqa: BLE001
+        pass
+
+    try:
+        trusted = engine.trust.get_peer(nid)
+        if trusted is not None:
+            return trusted.alias or (nid[:12] + "…")
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
 # ---------------------------------------------------------------------------
 # WebApp class
 # ---------------------------------------------------------------------------
@@ -2160,6 +2731,7 @@ class WebApp:
         self._thread: Optional[threading.Thread] = None
         self._app: Optional["Flask"] = None
         self._sock = None  # flask_sock.Sock, set in start() when available
+        self._shell_leases = ShellLeaseRegistry()
         # Bound to ``make_server`` so ``stop()`` can call ``shutdown()`` and
         # actually drain in-flight handlers before the engine closes its
         # SQLite stores.
@@ -2277,7 +2849,29 @@ class WebApp:
 
         @self._app.route("/")
         def index():
-            return render_template_string(_HTML, ascii_svg=_ASCII_SVG)
+            return render_template_string(
+                _HTML,
+                ascii_svg=_ASCII_SVG,
+                terminal_client_js=_TERMINAL_CLIENT_JS,
+            )
+
+        @self._app.route("/terminal/<nid>")
+        def terminal_page(nid):
+            from src.identity import validate_node_id
+
+            nid = (nid or "").strip().lower()
+            if not validate_node_id(nid):
+                return "invalid node id", 400
+            alias = _resolve_shell_alias(engine, nid)
+            if alias is None:
+                return "unknown node", 404
+            return render_template_string(
+                _TERMINAL_PAGE_HTML,
+                alias=alias,
+                node_id=nid,
+                short_node_id=nid[:12] + "…" + nid[-4:],
+                terminal_client_js=_TERMINAL_CLIENT_JS,
+            )
 
         @self._app.route("/api/dashboard")
         def api_dashboard():
@@ -2441,10 +3035,23 @@ class WebApp:
                 if not validate_node_id(nid):
                     ws.close()
                     return
-                if nid == engine.node_id:
-                    _serve_local_shell(ws, engine)
+                if _resolve_shell_alias(engine, nid) is None:
+                    ws.close(1008, "unknown node")
                     return
-                _serve_peer_shell(ws, engine, nid)
+                surface = request.args.get("surface", "embedded")
+                if surface not in {"embedded", "tab"}:
+                    surface = "embedded"
+                client_id = request.args.get("client", "")
+                if not _SHELL_CLIENT_RE.fullmatch(client_id):
+                    client_id = f"legacy-{uuid.uuid4().hex}"
+                _serve_browser_shell(
+                    ws,
+                    engine,
+                    self._shell_leases,
+                    nid,
+                    surface=surface,
+                    client_id=client_id,
+                )
         else:
             logger.warning(
                 "[webapp] flask-sock not installed — remote shell terminal disabled"
@@ -2562,6 +3169,8 @@ class WebApp:
             "processes": processes,
             "peers": peers,
             "chart": chart,
+            "shell_sessions": self._shell_leases.snapshot(),
+            "shell_capacity": self._shell_leases.max_sessions,
         }
 
     def _build_peers(self) -> list[dict]:

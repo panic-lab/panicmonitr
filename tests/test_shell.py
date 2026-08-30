@@ -280,5 +280,46 @@ class ShellPermissionTests(unittest.TestCase):
             self.assertFalse(ok)
 
 
+class ShellClientCancellationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_cancelled_open_releases_outbound_capacity(self) -> None:
+        target = "e" * 64
+        started = asyncio.Event()
+        never = asyncio.Event()
+
+        class _Trust:
+            def resolve_target(self, value):
+                return value, None
+
+        class _Endpoint:
+            async def connect(self, _addr, _alpn):
+                started.set()
+                await never.wait()
+
+        class _Node:
+            def endpoint(self):
+                return _Endpoint()
+
+        class _Iroh:
+            def node(self):
+                return _Node()
+
+        class _Client:
+            _iroh = _Iroh()
+            _trust = _Trust()
+            _shell_semaphore = asyncio.Semaphore(1)
+
+        client = _Client()
+        task = asyncio.create_task(MonitorEngine.open_peer_shell(client, target))
+        await asyncio.wait_for(started.wait(), timeout=1)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+
+        # A timed-out Flask relay cancels this coroutine. Capacity must be
+        # available immediately rather than leaking one of the four slots.
+        await asyncio.wait_for(client._shell_semaphore.acquire(), timeout=1)
+        client._shell_semaphore.release()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -529,7 +529,7 @@ class ShellClientMixin:
             # uni-stream is invisible to the peer until its opener writes. The
             # server's recv pump skips empty frames. (See _serve_shell.)
             await _write_framed(send_stream, b"")
-        except Exception:
+        except (Exception, asyncio.CancelledError):
             if conn is not None:
                 try:
                     conn.close(1, b"shell open failed")

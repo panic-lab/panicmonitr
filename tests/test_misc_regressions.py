@@ -15,7 +15,7 @@ from src.controlsock import _ControlHandler
 from src.identity import _atomic_write_bytes, _atomic_write_text
 from src.log import OP_GENESIS, TrustLog
 from src.notifier import WebhookNotifier
-from src.webapp import WebApp, _HTML
+from src.webapp import WebApp, _HTML, _TERMINAL_CLIENT_JS, _TERMINAL_PAGE_HTML
 
 
 class _ControlEngine:
@@ -173,6 +173,16 @@ class MiscRegressionTests(unittest.TestCase):
         self.assertIn("state.token !== token", _HTML)
         self.assertIn("getNodeId(d)", _HTML)
 
+    def test_web_terminal_surfaces_share_client_and_cross_tab_contract(self) -> None:
+        self.assertIn('id="term-open"', _HTML)
+        self.assertIn('id="term-open-tab"', _HTML)
+        self.assertIn("window.open('/terminal/'", _HTML)
+        self.assertIn("panic-shell-", _HTML)
+        self.assertIn("BroadcastChannel", _TERMINAL_CLIENT_JS)
+        self.assertIn("surface: this.surface", _TERMINAL_CLIENT_JS)
+        self.assertIn("requestFullscreen", _TERMINAL_PAGE_HTML)
+        self.assertIn("new window.PanicTerminal", _TERMINAL_PAGE_HTML)
+
 
 class _NullServer:
     def serve_forever(self):
@@ -228,6 +238,42 @@ class WebAuthTests(unittest.TestCase):
             # Logout clears it again.
             client.get("/logout")
             self.assertEqual(client.get("/api/dashboard").status_code, 401)
+        finally:
+            app.stop()
+
+    def test_terminal_page_is_authenticated_and_validates_known_nodes(self) -> None:
+        app = self._make_app()
+        try:
+            anon = app._app.test_client()
+            self.assertEqual(anon.get(f"/terminal/{'a' * 64}").status_code, 302)
+
+            client = app._app.test_client()
+            client.post("/login", data={"password": _TEST_PASSWORD})
+            local = client.get(f"/terminal/{'a' * 64}")
+            self.assertEqual(local.status_code, 200)
+            self.assertIn(b"local node", local.data)
+            self.assertIn(b"terminal-host", local.data)
+            self.assertEqual(client.get("/terminal/not-a-node").status_code, 400)
+            self.assertEqual(client.get(f"/terminal/{'b' * 64}").status_code, 404)
+        finally:
+            app.stop()
+
+    def test_dashboard_reports_public_shell_session_state(self) -> None:
+        app = self._make_app()
+        try:
+            token, _ = app._shell_leases.acquire(
+                "a" * 64, surface="tab", client_id="private-client"
+            )
+            app._shell_leases.mark_connected("a" * 64, token)
+            client = app._app.test_client()
+            client.post("/login", data={"password": _TEST_PASSWORD})
+            dashboard = client.get("/api/dashboard").get_json()
+            sessions = dashboard["shell_sessions"]
+            self.assertEqual(dashboard["shell_capacity"], 4)
+            self.assertEqual(sessions[0]["surface"], "tab")
+            self.assertEqual(sessions[0]["state"], "connected")
+            self.assertNotIn("client_id", sessions[0])
+            self.assertNotIn("token", sessions[0])
         finally:
             app.stop()
 

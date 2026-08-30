@@ -48,7 +48,7 @@ No Python, no virtualenv, no building anything. One command downloads a
 ready-to-run program for your computer and sets it up:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Pallav0099/panicmonitr/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/panic-lab/panicmonitr/main/install.sh | sh
 ```
 
 That's the whole install. It figures out which build your machine needs,
@@ -59,7 +59,7 @@ modern system (Debian 12+, Ubuntu 22.04+, Fedora 36+, or newer).
 
 - **Want it available for every user on the machine?** Run it with `sudo`:
   ```sh
-  curl -fsSL https://raw.githubusercontent.com/Pallav0099/panicmonitr/main/install.sh | sudo sh
+  curl -fsSL https://raw.githubusercontent.com/panic-lab/panicmonitr/main/install.sh | sudo sh
   ```
 - **Prefer to read a script before running it?** (Good instinct.) Download
   [`install.sh`](install.sh), open it in a text editor, then run `sh install.sh`.
@@ -77,7 +77,7 @@ Needs **Python 3.12+**. The binary above bundles its own interpreter, so this
 path is only for hacking on the code:
 
 ```fish
-git clone https://github.com/Pallav0099/panicmonitr.git && cd panicmonitr
+git clone https://github.com/panic-lab/panicmonitr.git && cd panicmonitr
 python3 -m venv .venv && source .venv/bin/activate   # fish: .venv/bin/activate.fish
 pip install -e .
 ```
@@ -89,7 +89,7 @@ touches the installed executable, stages the candidate on the destination
 filesystem, and atomically swaps it into place:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Pallav0099/panicmonitr/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/panic-lab/panicmonitr/main/install.sh | sh
 ```
 
 Your state -- identity (`secret.key`/`secret.meta`), trust log, peer cache, and
@@ -244,6 +244,22 @@ authenticated RCE into that node, so it is **strictly default-deny**:
   <img src="assets/remote-command-execution.png" alt="Remote command execution — a live PTY-backed bash session on a peer (running neofetch) driven from the dashboard terminal panel over iroh" width="900">
 </p>
 
+The node's Terminal card offers two ways to work:
+
+- **Open shell** keeps the terminal embedded in the node detail page.
+- **Open shell in new tab** opens `/terminal/<node_id>`, where xterm fills the
+  browser viewport and can optionally enter browser fullscreen. Each PC uses a
+  stable named tab, so choosing it again focuses the existing terminal instead
+  of opening another one.
+
+Only one dashboard terminal may own a given PC at a time, with at most four
+PCs open concurrently. The daemon enforces those limits at the WebSocket route;
+cross-tab browser notifications only make the dashboard update faster. A
+manually duplicated terminal URL is therefore rejected rather than spawning a
+second PTY. Different PCs can remain open in separate tabs and operate
+independently. Disconnect an embedded shell before opening that same PC in a
+dedicated tab; live PTY state is not transferred between page contexts.
+
 - A peer can open a shell on you **only** if you granted them the `shell`
   permission. It is **not** implied by `monitor` or `view_dashboard` (no
   fallback). The `*` wildcard *does* grant it -- avoid `*` if you don't want
@@ -361,6 +377,10 @@ for glancing, not reading:
   system/process/container/log depth.
 - **Incident history** -- a dedicated full-history page at
   `/incidents/<node_id>` for reading days of outages without scrubbing.
+- **Terminal workspace** -- choose an embedded shell for quick commands or a
+  full-tab `/terminal/<node_id>` workspace for longer sessions. The dashboard
+  shows when that PC's terminal is already owned elsewhere and focuses the
+  existing named tab when the browser permits it.
 
 Open any node to read its whole system -- live, straight off the peer:
 

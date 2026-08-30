@@ -1,7 +1,7 @@
 #!/bin/sh
 # panic-monitr installer — downloads the prebuilt binary for this machine.
 #
-#   curl -fsSL https://raw.githubusercontent.com/Pallav0099/panicmonitr/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/panic-lab/panicmonitr/main/install.sh | sh
 #
 # No Python required. Honors these environment variables:
 #   PANIC_MONITOR_VERSION   release tag to install (default: latest)
@@ -9,7 +9,7 @@
 #                           or ~/.local/bin when /usr/local/bin isn't writable)
 set -eu
 
-REPO="Pallav0099/panicmonitr"
+REPO="panic-lab/panicmonitr"
 VERSION="${PANIC_MONITOR_VERSION:-latest}"
 
 err()  { printf 'error: %s\n' "$*" >&2; exit 1; }
